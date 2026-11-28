@@ -176,3 +176,168 @@ def prepare_models(comfy_dir, cache_dir, blackwell, include_image=True, include_
         raise RuntimeError("模型准备不完整，不能启动。")
     print(f"模型准备完成：{(time.time()-t0)/60:.1f} 分钟")
     return [p[2] for p in plan]
+
+
+# Pre-download is deliberately independent of torch, CUDA and ComfyUI.
+# Include both architecture variants plus the original low-VRAM recipe.
+def all_cache_files(include_image=True, include_rewriter=True):
+    return list(dict.fromkeys(
+        file_list(True, include_image, include_rewriter, (*PRODUCTION_MODES, "classic"))
+        + file_list(False, include_image, include_rewriter, PRODUCTION_MODES)
+    ))
+
+
+def _manifest(cache):
+    import json
+    path = cache / ".toybox-model-manifest.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _save_manifest(cache, manifest):
+    import json
+    path = cache / ".toybox-model-manifest.json"
+    partial = path.with_suffix(".json.partial")
+    partial.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    partial.replace(path)
+
+
+def _record_matches(record, repo, name, cached):
+    return (isinstance(record, dict) and record.get("repo") == repo
+            and record.get("name") == name
+            and isinstance(record.get("size"), int) and record["size"] > 0
+            and valid(cached, record["size"]))
+
+
+def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=True,
+                   local_models=None, download_missing=True):
+    """Write checkpoints directly to the mounted Drive, with resumable staging.
+
+    No GPU check, no ComfyUI dependency, no /content weight staging.
+    Existing complete files are never deleted. The manifest records exact byte
+    lengths and remote identity; it does not claim full SHA256 verification.
+    """
+    # Avoid xet's extra local cache during a Drive-only download. This function
+    # is normally run in a fresh Python process with these env variables set.
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
+    from huggingface_hub import get_hf_file_metadata, hf_hub_url, hf_hub_download
+
+    cache = Path(cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    staging = cache / ".downloads"
+    manifest = _manifest(cache)
+    files = all_cache_files(include_image, include_rewriter) if files is None else list(dict.fromkeys(files))
+    token = os.environ.get("HF_TOKEN") or None
+    plan = []
+    seen = {}
+    for repo, name, folder in files:
+        basename = Path(name).name
+        if basename in seen and seen[basename] != (repo, name):
+            raise RuntimeError(f"模型文件名冲突，未覆盖已有权重：{basename}")
+        seen[basename] = (repo, name)
+        cached = cache / basename
+        old = manifest.get(basename)
+        if _record_matches(old, repo, name, cached):
+            plan.append((repo, name, folder, cached, old["size"], old.get("revision")))
+            continue
+        if not download_missing:
+            raise RuntimeError(f"云盘缺少已验证模型 {basename}，请先运行模型预下载。")
+        print(f"检查模型：{basename}", flush=True)
+        meta = get_hf_file_metadata(hf_hub_url(repo, name), token=token)
+        if not meta.size or not meta.commit_hash:
+            raise RuntimeError(f"无法确认模型大小或版本：{repo}/{name}")
+        if cached.exists() and not valid(cached, meta.size):
+            raise RuntimeError(f"云盘已有同名文件但大小不符，请检查后手动处理：{cached}")
+        plan.append((repo, name, folder, cached, meta.size, meta.commit_hash))
+
+    total = sum(p[4] for p in plan)
+    missing = sum(p[4] for p in plan if not valid(p[3], p[4]))
+    print(f"本次模型 {len(plan)} 个，共 {total/GIB:.1f} GiB；云盘需新增约 {missing/GIB:.1f} GiB", flush=True)
+    print(f"模型仓库：{cache}；请确认谷歌云盘配额充足。", flush=True)
+    # Drive mounts may report a filesystem quota rather than Google's actual
+    # shared account quota. Partially downloaded files can already occupy it.
+    print(f"云盘报告剩余空间：{shutil.disk_usage(cache).free/GIB:.1f} GiB（仅供参考）", flush=True)
+    for i, (repo, name, folder, cached, size, revision) in enumerate(plan, 1):
+        if valid(cached, size):
+            print(f"[{i}/{len(plan)}] 已缓存：{cached.name}", flush=True)
+        else:
+            candidate = Path(local_models) / folder / cached.name if local_models else None
+            if valid(candidate, size):
+                print(f"[{i}/{len(plan)}] 保存现有本地模型到云盘：{cached.name}", flush=True)
+                atomic_copy(candidate, cached)
+            else:
+                if not download_missing:
+                    raise RuntimeError(f"云盘缺少模型：{cached.name}")
+                # local_dir is on Drive: the Hub retains partial downloads there.
+                # Download one model at a time and rename on the same filesystem.
+                repo_stage = staging / repo.replace("/", "--")
+                repo_stage.mkdir(parents=True, exist_ok=True)
+                print(f"[{i}/{len(plan)}] 直接下载到云盘：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
+                got = Path(hf_hub_download(repo_id=repo, filename=name, revision=revision,
+                                           local_dir=str(repo_stage), token=token,
+                                           cache_dir=str(staging / ".hub-cache")))
+                if not valid(got, size):
+                    raise RuntimeError(f"下载不完整：{name}；重新运行可继续。")
+                if cached.exists():
+                    if not valid(cached, size):
+                        raise RuntimeError(f"同名模型发生冲突：{cached}")
+                else:
+                    got.replace(cached)
+        if not valid(cached, size):
+            raise RuntimeError(f"云盘模型未完成：{cached.name}")
+        manifest[cached.name] = {"repo": repo, "name": name, "size": size, "revision": revision}
+        _save_manifest(cache, manifest)
+    print("✅ 云盘模型全部就绪。可以关闭本次运行环境；下次启动无需重新下载已缓存模型。", flush=True)
+    return [p[3] for p in plan]
+
+
+def prepare_runtime_models(comfy_dir, cache_dir, blackwell, modes,
+                           include_image=True, include_rewriter=True,
+                           prefer_local=False, download_missing=True):
+    """Prepare compatible filenames without downloading or copying unused profiles.
+
+    All selected, compatible models are visible to ComfyUI. The submitted
+    workflow determines which weights are actually loaded into RAM/VRAM.
+    Optional local acceleration copies only the default mode and shared image/
+    rewrite assets, bounded by available disk; others remain Drive links.
+    """
+    comfy_dir, cache = Path(comfy_dir), Path(cache_dir)
+    modes = tuple(modes)
+    if not modes:
+        raise ValueError("没有可用的生产模式")
+    files = file_list(blackwell, include_image, include_rewriter, modes)
+    cached = prefetch_cache(cache, files=files, local_models=comfy_dir / "models",
+                           download_missing=download_missing)
+    local_priority = set(file_list(blackwell, include_image, include_rewriter, modes[:1]))
+    reserve = 12 * GIB
+    targets = []
+    for (repo, name, folder), source in zip(files, cached):
+        target = comfy_dir / "models" / folder / Path(name).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        size = source.stat().st_size
+        if target.exists() and not target.is_symlink():
+            if not valid(target, size):
+                raise RuntimeError(f"本地存在大小不匹配的模型，未自动删除：{target}")
+            targets.append(target)
+            continue
+        if target.is_symlink():
+            if target.resolve() == source.resolve() and not prefer_local:
+                targets.append(target)
+                continue
+            target.unlink()
+        if (prefer_local and (repo, name, folder) in local_priority
+                and shutil.disk_usage(comfy_dir).free >= size + reserve):
+            print(f"加速缓存：{source.name}", flush=True)
+            try:
+                atomic_copy(source, target)
+            except OSError as exc:
+                print(f"本地复制失败，改用云盘：{exc}", flush=True)
+                link_cached(source, target)
+        else:
+            link_cached(source, target)
+        targets.append(target)
+    return targets
