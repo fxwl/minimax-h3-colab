@@ -323,6 +323,7 @@ class RuntimeModelCache:
         self._report(phase="copying", name=local.name, copied=0, size=size)
         h = hashlib.sha256()
         copied = 0
+        last_report = time.monotonic()
         try:
             with source.open("rb") as inp, partial.open("xb") as out:
                 for chunk in iter(lambda: inp.read(8*1024*1024), b""):
@@ -335,6 +336,9 @@ class RuntimeModelCache:
                     h.update(chunk)
                     copied += len(chunk)
                     self._report(copied=copied)
+                    if time.monotonic()-last_report >= 1:
+                        self._refresh(copied=copied)
+                        last_report = time.monotonic()
                 out.flush()
                 os.fsync(out.fileno())
             if copied != size or not _valid(partial, size):
