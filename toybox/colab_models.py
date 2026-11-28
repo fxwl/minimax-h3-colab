@@ -353,11 +353,12 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     for item in plan:
         repo, name, _, cached, size, revision = item
         if valid(cached, size):
-            cleaned_bytes += cleanup_item(item)
-            old = manifest.get(cached.name, {})
             manifest[cached.name] = {"repo": repo, "name": name, "size": size,
                                      "revision": revision, "sha256": checksums.get(cached.name)}
     _save_manifest(cache, manifest)
+    for item in plan:
+        if valid(item[3], item[4]):
+            cleaned_bytes += cleanup_item(item)
     print(f"启动恢复：已归档 {sum(valid(p[3], p[4]) for p in plan)}/{len(plan)} 个；"
           f"恢复遗留云盘模型 {recovered} 个；去重释放 {cleaned_bytes/GIB:.2f} GiB", flush=True)
 
@@ -514,6 +515,10 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                             # An archive has now been written, fsynced, size-checked
                             # and recorded. Never delete the source before record().
                             if remove_local and source.is_file() and not source.is_symlink():
+                                # Freshly copied, fsynced and recorded staging file.
+                                # This is not a second checksum read of the mounted
+                                # destination; final cloud synchronization is in Colab.
+                                cleaned_bytes += source.stat().st_size
                                 source.unlink()
                             cleaned_bytes += cleanup_item(item, trusted=True)
                         except Exception as exc:
