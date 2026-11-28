@@ -1,11 +1,15 @@
 """Colab model preparation: one persistent cache, bounded local disk staging."""
 import os
+import hashlib
 import shutil
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import threading
 from download_progress import DownloadProgress
+from model_cache_recovery import (sha256_etag, sha256_file, model_candidates,
+                                  partial_candidates, promote_cloud_copy, deduplicate,
+                                  remove_duplicate)
 from pathlib import Path
 
 from quality_profile import production_files, PRODUCTION_MODES, OFFICIAL_REPO
@@ -204,7 +208,10 @@ def _save_manifest(cache, manifest):
     import json
     path = cache / ".toybox-model-manifest.json"
     partial = path.with_suffix(".json.partial")
-    partial.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    with partial.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(manifest, indent=2, ensure_ascii=False))
+        stream.flush()
+        os.fsync(stream.fileno())
     partial.replace(path)
 
 
@@ -248,7 +255,8 @@ MAX_DOWNLOAD_WORKERS = 1
 
 def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=True,
                    local_models=None, download_missing=True, accelerate=False,
-                   staging_root=None, show_progress=False):
+                   staging_root=None, show_progress=False,
+                   cleanup_duplicates=False, legacy_local_dir=None):
     """Write checkpoints directly to the mounted Drive, with resumable staging.
 
     No GPU check or ComfyUI dependency. Separate download and archive pools
@@ -262,7 +270,10 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     cache = Path(cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
     staging = cache / ".downloads"
-    local_stage = Path(staging_root or "/content/h3_model_staging") if accelerate else None
+    local_cache_stage = Path(staging_root or "/content/h3_model_staging")
+    local_stage = local_cache_stage if accelerate else None
+    local_models = Path(local_models) if local_models else None
+    legacy_local = Path(legacy_local_dir) if legacy_local_dir else None
     if local_stage is not None:
         local_stage.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HUB_DISABLE_XET"] = "0"
@@ -287,6 +298,9 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     token = os.environ.get("HF_TOKEN") or None
     plan = []
     seen = {}
+    checksums = {}
+    recovered = 0
+    cleaned_bytes = 0
     for repo, name, folder in files:
         basename = Path(name).name
         if basename in seen and seen[basename] != (repo, name):
@@ -295,6 +309,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         cached = cache / basename
         old = manifest.get(basename)
         if _record_matches(old, repo, name, cached):
+            checksums[basename] = sha256_etag(old.get("sha256"))
             plan.append((repo, name, folder, cached, old["size"], old.get("revision")))
             continue
         if not download_missing:
@@ -306,9 +321,45 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
             raise RuntimeError(f"模型元数据检查失败：{repo}/{name}；{type(exc).__name__}。请检查远端文件路径、HF_TOKEN 和网络。") from exc
         if not meta.size or not meta.commit_hash:
             raise RuntimeError(f"无法确认模型大小或版本：{repo}/{name}")
+        expected = sha256_etag(getattr(meta, "etag", None))
+        checksums[basename] = expected
         if cached.exists() and not valid(cached, meta.size):
-            raise RuntimeError(f"云盘已有同名文件但大小不符，请检查后手动处理：{cached}")
+            raise RuntimeError(f"云盘已有同名文件但大小不符，已保留原文件：{cached}")
+        candidates = model_candidates(cache, local_cache_stage, local_models, legacy_local,
+                                      repo, name, folder)
+        if not valid(cached, meta.size):
+            if promote_cloud_copy(cached, meta.size, expected, candidates):
+                recovered += 1
+        elif expected and not _record_matches(old, repo, name, cached):
+            # A legacy flat file without a reliable manifest is adopted only
+            # after checking it against the remote content digest.
+            print(f"恢复旧归档记录，校验：{basename}", flush=True)
+            if sha256_file(cached) != expected:
+                raise RuntimeError(f"云盘同名模型 SHA-256 不符，未删除任何副本：{cached}")
         plan.append((repo, name, folder, cached, meta.size, meta.commit_hash))
+
+    # Reconcile the manifest before displaying initial progress or downloading.
+    # Only clean model paths explicitly owned by this downloader.
+    def cleanup_item(item, trusted=False):
+        repo, name, folder, cached, size, _ = item
+        if not cleanup_duplicates:
+            return 0
+        return deduplicate(cached, size, checksums.get(cached.name),
+                           model_candidates(cache, local_cache_stage, local_models, legacy_local,
+                                            repo, name, folder),
+                           partial_candidates(cache, local_cache_stage, legacy_local, repo, name),
+                           trusted=trusted)
+
+    for item in plan:
+        repo, name, _, cached, size, revision = item
+        if valid(cached, size):
+            cleaned_bytes += cleanup_item(item)
+            old = manifest.get(cached.name, {})
+            manifest[cached.name] = {"repo": repo, "name": name, "size": size,
+                                     "revision": revision, "sha256": checksums.get(cached.name)}
+    _save_manifest(cache, manifest)
+    print(f"启动恢复：已归档 {sum(valid(p[3], p[4]) for p in plan)}/{len(plan)} 个；"
+          f"恢复遗留云盘模型 {recovered} 个；去重释放 {cleaned_bytes/GIB:.2f} GiB", flush=True)
 
     total = sum(p[4] for p in plan)
     missing = sum(p[4] for p in plan if not valid(p[3], p[4]))
@@ -325,11 +376,12 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         repo, name, _, cached, size, revision = item
         if not valid(cached, size):
             raise RuntimeError(f"云盘模型未完成：{cached.name}")
-        manifest[cached.name] = {"repo": repo, "name": name, "size": size, "revision": revision}
+        manifest[cached.name] = {"repo": repo, "name": name, "size": size,
+                                 "revision": revision, "sha256": checksums.get(cached.name)}
         _save_manifest(cache, manifest)
         progress.change(cached.name, "complete", done=size, archive=size)
 
-    def archive(source, cached, size, remove_local):
+    def archive(source, cached, size):
         progress.change(cached.name, "waiting_archive", done=size)
         with drive_lock:
             progress.change(cached.name, "archiving", archive=0)
@@ -340,6 +392,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                 print(f"归档到云盘：{cached.name}", flush=True)
                 partial = cached.with_name(cached.name + ".partial")
                 copied = 0
+                digest = hashlib.sha256()
                 # Do not delete an intact local download if archiving fails.
                 with source.open("rb") as inp, partial.open("wb") as out:
                     while True:
@@ -347,16 +400,23 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                         if not chunk:
                             break
                         out.write(chunk)
+                        digest.update(chunk)
                         copied += len(chunk)
                         progress.change(cached.name, archive=copied)
+                    out.flush()
+                    os.fsync(out.fileno())
                 if copied != size or not valid(partial, size):
                     raise RuntimeError(f"云盘归档校验失败：{cached.name}")
+                actual = digest.hexdigest()
+                expected = checksums.get(cached.name)
+                if expected and actual != expected:
+                    raise RuntimeError(f"模型 SHA-256 校验失败，保留本地和云盘暂存：{cached.name}")
+                checksums[cached.name] = actual
                 partial.replace(cached)
             if not valid(cached, size):
                 raise RuntimeError(f"云盘归档校验失败：{cached.name}")
             progress.change(cached.name, "verifying", archive=size)
-            if remove_local:
-                source.unlink()
+            # The coordinator records the archive before removing local files.
             rate = size / max(.01, time.monotonic()-started) / 1e6
             print(f"云盘归档完成：{cached.name}，平均复制 {rate:.1f} MB/s", flush=True)
 
@@ -440,17 +500,22 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         with ThreadPoolExecutor(max_workers=workers) as downloads, ThreadPoolExecutor(max_workers=1) as archives:
             def enqueue_archive(item, source, remove_local):
                 progress.change(item[3].name, "waiting_archive", done=item[4])
-                future = archives.submit(archive, source, item[3], item[4], remove_local)
-                archiving[future] = item
+                future = archives.submit(archive, source, item[3], item[4])
+                archiving[future] = (item, source, remove_local)
 
             while queue or downloading or archiving:
                 # The main coordinator is the only manifest writer.
                 for future in list(archiving):
                     if future.done():
-                        item = archiving.pop(future)
+                        item, source, remove_local = archiving.pop(future)
                         try:
                             future.result()
                             record(item)
+                            # An archive has now been written, fsynced, size-checked
+                            # and recorded. Never delete the source before record().
+                            if remove_local and source.is_file() and not source.is_symlink():
+                                source.unlink()
+                            cleaned_bytes += cleanup_item(item, trusted=True)
                         except Exception as exc:
                             first_error = first_error or exc
                             progress.change(item[3].name, "error")
@@ -463,6 +528,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                                 enqueue_archive(item, source, True)
                             else:
                                 record(item)
+                                cleaned_bytes += cleanup_item(item, trusted=True)
                         except Exception as exc:
                             first_error = first_error or exc
                             progress.change(item[3].name, "error")
@@ -477,15 +543,23 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                 reserved = sum(amount for _, _, amount in downloading.values())
                 direct_busy = any(location == "drive" for _, location, _ in downloading.values())
 
-                # Reuse intact existing ComfyUI weights without consuming a
-                # download slot. Limit the independent archive queue.
+                # Reuse finalized local files left by interrupted older versions,
+                # without invoking HF again or moving their download destination.
+                def ready_local(item):
+                    repo, name, folder, cached, size, _ = item
+                    for path, _, kind in model_candidates(cache, local_cache_stage, local_models,
+                                                          legacy_local, repo, name, folder):
+                        if kind.startswith("local_") and valid(path, size):
+                            return path, kind
+                    return None
+
                 if queue and len(archiving) < archive_backlog:
                     for idx, item in enumerate(queue):
-                        _, _, folder, cached, size, _ = item
-                        candidate = Path(local_models) / folder / cached.name if local_models else None
-                        if valid(candidate, size):
+                        candidate = ready_local(item)
+                        if candidate:
+                            path, kind = candidate
                             queue.pop(idx)
-                            enqueue_archive(item, candidate, False)
+                            enqueue_archive(item, path, kind == "local_stage")
                             break
 
                 # Never overlap HF file transfers. A completed local file can
@@ -495,8 +569,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                     direct_fallback = None
                     for idx, item in enumerate(queue):
                         repo, name, folder, cached, size, _ = item
-                        candidate = Path(local_models) / folder / cached.name if local_models else None
-                        if valid(candidate, size):
+                        if ready_local(item):
                             continue
                         drive_stage = staging / repo.replace("/", "--")
                         if existing_drive_stage(drive_stage, name):
@@ -531,7 +604,8 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                                    available_ram=available_ram,
                                    free_disk=free_disk,
                                    reserved_disk=sum(amount for _, _, amount in downloading.values()),
-                                   direct_drive=direct_busy)
+                                   direct_drive=direct_busy,
+                                   cleaned_bytes=cleaned_bytes)
 
                 active = tuple(downloading) + tuple(archiving)
                 if active:
@@ -542,7 +616,8 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
             raise first_error
     finally:
         progress.close()
-    print("✅ 云盘模型全部就绪。可以关闭本次运行环境；下次启动无需重新下载已缓存模型。", flush=True)
+    print(f"去重累计释放：{cleaned_bytes/GIB:.2f} GiB", flush=True)
+    print("✅ 云盘模型归档与清单全部就绪；关闭运行环境前请确认云盘同步完成。", flush=True)
     return [p[3] for p in plan]
 
 
