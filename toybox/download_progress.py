@@ -20,6 +20,7 @@ class DownloadProgress:
         self.rows = {}
         self.thread = None
         self.last_sample = {}
+        self.resource_state = {}
         for _, _, _, path, size, _ in plan:
             cached = path.is_file() and path.stat().st_size == size
             self.rows[path.name] = {"name": path.name, "size": size,
@@ -39,6 +40,10 @@ class DownloadProgress:
                 r["done"] = min(r["size"], max(0, int(done)))
             if archive is not None:
                 r["archive"] = min(r["size"], max(0, int(archive)))
+
+    def resources(self, **snapshot):
+        with self.lock:
+            self.resource_state.update(snapshot)
 
     def bar_class(self, name):
         from tqdm import tqdm
@@ -112,7 +117,8 @@ class DownloadProgress:
             payload = {"total": total, "stored": stored, "prepared": prepared,
                        "count": len(rows),
                        "completed": sum(r["stage"] in ("cached", "complete") for r in rows),
-                       "elapsed": round(now-self.start), "rows": rows}
+                       "elapsed": round(now-self.start), "rows": rows,
+                       "resources": dict(self.resource_state)}
             sys.stdout.write(self.prefix + json.dumps(payload, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
