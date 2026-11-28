@@ -1,9 +1,9 @@
 """Quality-first video profile. All parameters are explicit and independent of classic Toybox."""
-QUALITY_MODEL = "s3_10ErosMax_SingularityV2_TriPRISM_dmad085_pdmd0333_realism15_bf16.safetensors"
+QUALITY_MODEL = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_dmad_pdmd_realism_bf16.safetensors"
 QUALITY_CLIP = "qwen3vl_32b_minimax_h3_bf16.safetensors"
 QUALITY_VAE = "minimax_h3_video_vae_fp16.safetensors"
 QUALITY_STEPS = 8
-BALANCED_MODEL = "s3_10ErosMax_SingularityV2_TriPRISM_dmad085_pdmd0333_realism15_int8_convrot.safetensors"
+BALANCED_MODEL = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_dmad_pdmd_realism_int8_convrot.safetensors"
 FAST_MODEL = "fasth3_omniref_qad_nvfp4_comfy.safetensors"
 FAST_FP8_MODEL = "fasth3_omniref_fp8_comfy.safetensors"
 CLIP_NVFP4 = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
