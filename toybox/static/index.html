@@ -179,6 +179,11 @@
       <div class="hint" id="schedulerGpu">正在获取显卡资源…</div>
       <div class="scheduler-track"><div id="schedulerBar"></div></div>
       <div class="hint" id="schedulerReason">优先保持生成质量，资源充足时自动并行。</div>
+      <div id="schedulerDiskCache" hidden>
+        <div class="hint" id="schedulerDiskUsage"></div>
+        <div class="scheduler-track"><div id="schedulerDiskBar" style="height:100%;background:#489267;width:0%"></div></div>
+        <div class="hint" id="schedulerDiskStatus"></div>
+      </div>
     </div>
     <div id="jobList" class="job-list"></div>
   </section>
