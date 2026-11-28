@@ -250,7 +250,7 @@ class AdaptivePool:
                 self.pending.appendleft(jid)
                 # Confirmed OOM, not an uncertain network error. Retry only after wave drains.
                 continue
-            if not error and key and not job["parallel"] and job["samples"] >= 4:
+            if not error and key and not job["parallel"] and not self.proc and job["samples"] >= 4:
                 old = self.profiles.get(key, {})
                 self.profiles[key] = {"gpu": max(job["peak_gpu"], old.get("gpu", 0)),
                                       "ram": max(job["peak_ram"], old.get("ram", 0)),
@@ -305,7 +305,9 @@ class AdaptivePool:
                 self.reason = "serial_safe"
                 return
             if not self.ready:
-                self.launch_secondary()
+                # Do not pay the startup cost repeatedly for short jobs.
+                if profile["seconds"] >= 60 and now - running["started"] < profile["seconds"] * .45:
+                    self.launch_secondary()
                 return
             # Recheck fresh measurements after process startup, before allocating model weights.
             if not can_overlap(profile, self.sample, self.utilization):
