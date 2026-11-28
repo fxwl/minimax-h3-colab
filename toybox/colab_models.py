@@ -637,13 +637,14 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
 def prepare_runtime_models(comfy_dir, cache_dir, blackwell, modes,
                            include_image=True, include_rewriter=True,
                            prefer_local=False, download_missing=True):
-    """Prepare compatible filenames without downloading or copying unused profiles.
+    """Attach weights without pre-copying a complete production profile.
 
-    All selected, compatible models are visible to ComfyUI. The submitted
-    workflow determines which weights are actually loaded into RAM/VRAM.
-    Optional local acceleration copies only the default mode and shared image/
-    rewrite assets, bounded by available disk; others remain Drive links.
+    Smart local acceleration is now task-driven: initialize only the model
+    links and cache index here. The idle inference scheduler prepares requested
+    weights and reclaims the bounded local cache when necessary.
     """
+    from runtime_model_cache import RuntimeModelCache
+
     comfy_dir, cache = Path(comfy_dir), Path(cache_dir)
     modes = tuple(modes)
     if not modes:
@@ -651,32 +652,13 @@ def prepare_runtime_models(comfy_dir, cache_dir, blackwell, modes,
     files = file_list(blackwell, include_image, include_rewriter, modes)
     cached = prefetch_cache(cache, files=files, local_models=comfy_dir / "models",
                            download_missing=download_missing)
-    local_priority = set(file_list(blackwell, include_image, include_rewriter, modes[:1]))
-    reserve = 12 * GIB
-    targets = []
-    for (repo, name, folder), source in zip(files, cached):
-        target = comfy_dir / "models" / folder / Path(name).name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        size = source.stat().st_size
-        if target.exists() and not target.is_symlink():
-            if not valid(target, size):
-                raise RuntimeError(f"本地存在大小不匹配的模型，未自动删除：{target}")
-            targets.append(target)
-            continue
-        if target.is_symlink():
-            if target.resolve() == source.resolve() and not prefer_local:
-                targets.append(target)
-                continue
-            target.unlink()
-        if (prefer_local and (repo, name, folder) in local_priority
-                and shutil.disk_usage(comfy_dir).free >= size + reserve):
-            print(f"加速缓存：{source.name}", flush=True)
-            try:
-                atomic_copy(source, target)
-            except OSError as exc:
-                print(f"本地复制失败，改用云盘：{exc}", flush=True)
-                link_cached(source, target)
-        else:
-            link_cached(source, target)
-        targets.append(target)
-    return targets
+    manager = RuntimeModelCache(comfy_dir, cache, enabled=prefer_local)
+    manager.configure(files, cached, _manifest(cache))
+    status = manager.status()
+    print(f"模型已挂载：{len(files)} 个；本地缓存 {status['used']/GIB:.1f}/"
+          f"{status['budget']/GIB:.1f} GiB，磁盘保留 {status['reserve']/GIB:.1f} GiB。", flush=True)
+    if prefer_local:
+        print("智能按需缓存：启动时不预复制权重，任务执行前才缓存所需模型。", flush=True)
+    else:
+        print("仅云盘模式：直接引用云盘权重，不创建本地模型副本。", flush=True)
+    return [comfy_dir / "models" / folder / Path(name).name for _, name, folder in files]
