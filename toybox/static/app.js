@@ -1,31 +1,33 @@
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
-const KIND_LABEL = { image: "圖片", video: "影片", audio: "音訊" };
+const KIND_LABEL = { image: "图片", video: "视频", audio: "音频" };
 const KIND_ICON = { image: "🖼", video: "🎬", audio: "🎵" };
 const MENTION_RE = /@(圖片|图片|Image|影片|视频|Video|音訊|音频|Audio)\s?(\d+)/gi;
 const MENTION_KIND = { "圖片": "image", "图片": "image", image: "image", "影片": "video", "视频": "video", video: "video", "音訊": "audio", "音频": "audio", audio: "audio" };
 const PLACEHOLDER = {
-  ref: "描述你想要的影片，輸入 @ 選擇參考素材。\n例：@圖片1 的少女在月夜花田舉起大鐮刀，轉身輕聲說：「今晚的月色，很適合收割。」\n要接續一支影片：把它加進參考、切成「延伸」，再寫接下來發生什麼。",
-  frames: "描述從首格走到尾格之間發生什麼（只放一張也可以）。\n例：她放下手上的書，起身走到窗邊拉開窗簾，陽光灑進整個房間。",
-  text: "用文字描述整支影片：畫面、動作、對白、聲音。\n例：深夜的便利商店，店員一邊打哈欠一邊補貨，門鈴突然響起，一隻淋濕的橘貓走了進來。",
-  agent: "一句話說你想要的短片，參考圖會自動分配到每一段。\n例：@圖片1 的少女在月下花田遇見一隻迷路的小狐狸，最後抱著牠一起回家。\n做好之後，可以在下面用一句話修改（例：第二段改成下雨），只會重做受影響的段落。",
-  projects: "寫一句想法、貼上一份大綱，按「🎬 開一部新作品」；或點下面的方塊繼續做已有的作品。\n例：外送員小雨在暴雨夜送餐到頂樓豪宅，開門的是三年前不告而別的前男友阿凱……",
-  image: "描述你想要的畫面；有參考圖就用 @ 標記它們。\n例：@圖片1 的女孩穿著 @圖片2 的外套，站在雨夜的霓虹街口，回頭看鏡頭。\n畫好之後按「🎬 變成影片」，這張圖就會直接當首格動起來。",
+  ref: "描述你想要的视频，输入 @ 选择参考素材。\n例：@图片1 的少女在月夜花田举起大镰刀，转身轻声说：「今晚的月色，很适合收割。」\n要接续一支视频：把它加进参考、切成「延伸」，再写接下来发生什么。",
+  frames: "描述从首帧走到尾帧之间发生什么（只放一张也可以）。\n例：她放下手上的书，起身走到窗边拉开窗帘，阳光洒进整个房间。",
+  text: "用文字描述整支视频：画面、动作、对白、声音。\n例：深夜的便利商店，店员一边打哈欠一边补货，门铃突然响起，一只淋湿的橘猫走了进来。",
+  agent: "一句话说你想要的短片，参考图会自动分配到每一段。\n例：@图片1 的少女在月下花田遇见一只迷路的小狐狸，最后抱着它一起回家。\n做好之后，可以在下面用一句话修改（例：第二段改成下雨），只会重做受影响的段落。",
+  projects: "写一句想法、贴上一份大纲，按「🎬 开一部新作品」；或点下面的方块继续做已有的作品。\n例：外送员小雨在暴雨夜送餐到顶楼豪宅，开门的是三年前不告而别的前男友阿凯……",
+  image: "描述你想要的画面；有参考图就用 @ 标记它们。\n例：@图片1 的女孩穿着 @图片2 的外套，站在雨夜的霓虹街口，回头看镜头。\n画好之后按「🎬 变成视频」，这张图就会直接当首帧动起来。",
 };
-const TASK_NAME = { Ref2VA: "參考", T2VA: "純文字", I2VA: "首格", FL2VA: "頭尾格", L2VA: "尾格", T2I: "文生圖", Edit: "參考生圖" };
+const TASK_NAME = { Ref2VA: "参考", T2VA: "纯文字", I2VA: "首帧", FL2VA: "首尾帧", L2VA: "尾帧", T2I: "文图片生成", Edit: "参考图片生成" };
 const REF_HINT = {
-  ref: "在素材庫按「＋參考」加入，再用 <b>@</b> 標記；影片可以切成「延伸」",
-  image: "最多 9 張參考圖，用 <b>@</b> 標記；不標記就照順序全部使用",
-  agent: "角色、場景的參考圖（照順序叫 圖片1、圖片2…），規劃模型會決定每一段用哪幾張",
+  ref: "在素材库按「＋参考」加入，再用 <b>@</b> 标记；视频可以切成「延伸」",
+  image: "最多 9 张参考图，用 <b>@</b> 标记；不标记就照顺序全部使用",
+  agent: "角色、场景的参考图（照顺序叫 图片1、图片2…），规划模型会决定每一段用哪几张",
 };
 // tray-using modes that only take pictures
 const PICTURE_TRAY = new Set(["image", "agent"]);
 
+const PRODUCTION_LABEL = {quality: "极致画质", balanced: "高质量生产", speed: "高速生产", classic: "经典模式"};
+const PRODUCTION_HINT = {quality: "TriPRISM BF16 · 32B BF16 编码器 · FP16 视频 VAE；优先成片质量。", balanced: "TriPRISM INT8 ConvRot · 量化 32B 编码器 · FP16 视频 VAE；兼顾画质和吞吐。", speed: "FastH3 Omni · 量化 32B 编码器 · FP16 视频 VAE；适合批量生产。", classic: "经典 PRISM 工作流。"};
 const state = {
   library: [], folders: [], folder: null, tray: [], libKind: "all", mode: "ref", first: null, last: null,
   aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", top: "video", videoMode: "ref",
-  config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {},
+  config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {}, videoProfile: null,
 };
 
 // ------------------------------------------------------------ api
@@ -55,7 +57,7 @@ function fmtEta(sec) {
   if (sec == null) return "";
   if (sec < 6) return "快好了！";
   const m = Math.floor(sec / 60), s = Math.round(sec % 60);
-  return "還要約 " + (m ? `${m} 分 ` : "") + `${s} 秒`;
+  return "还要约 " + (m ? `${m} 分 ` : "") + `${s} 秒`;
 }
 
 // ------------------------------------------------------------ library
@@ -74,12 +76,12 @@ function cardActions(a) {
   const inTray = state.tray.some(t => t.id === a.id);
   const btns = [];
   if (state.mode === "ref" || (PICTURE_TRAY.has(state.mode) && a.kind === "image"))
-    btns.push(`<button class="pill small yellow" data-act="add">${inTray ? "已加入 ✓" : "＋參考"}</button>`);
+    btns.push(`<button class="pill small yellow" data-act="add">${inTray ? "已加入 ✓" : "＋参考"}</button>`);
   if (state.mode === "frames" && a.kind === "image") {
-    btns.push(`<button class="pill small mint" data-act="first">設為首格</button>`);
-    btns.push(`<button class="pill small mint" data-act="last">設為尾格</button>`);
+    btns.push(`<button class="pill small mint" data-act="first">设为首帧</button>`);
+    btns.push(`<button class="pill small mint" data-act="last">设为尾帧</button>`);
   }
-  btns.push(`<button class="pill small" data-act="del">刪除</button>`);
+  btns.push(`<button class="pill small" data-act="del">删除</button>`);
   return btns.join("");
 }
 
@@ -88,7 +90,7 @@ const folderOf = a => (a.folder && state.folders.some(f => f.id === a.folder) ? 
 
 function renderCrumbs() {
   const cur = state.folders.find(f => f.id === state.folder);
-  $("#crumbs").innerHTML = `<span class="crumb ${cur ? "" : "cur"}" data-crumb="root" title="把素材拖到這裡可以移出資料夾">🧸 全部素材</span>` +
+  $("#crumbs").innerHTML = `<span class="crumb ${cur ? "" : "cur"}" data-crumb="root" title="把素材拖到这里可以移出文件夹">🧸 全部素材</span>` +
     (cur ? ` › <span class="crumb cur">📁 ${esc(cur.name)}</span>` : "");
 }
 
@@ -98,17 +100,17 @@ function renderLibrary() {
   const folders = state.folder ? [] : state.folders.map(f => {
     const inside = state.library.filter(a => folderOf(a) === f.id);
     const thumbs = inside.filter(a => a.thumb).slice(0, 4);
-    return `<div class="folder" data-folder="${f.id}" title="點開資料夾；把素材拖到這裡就會放進去">
+    return `<div class="folder" data-folder="${f.id}" title="点开文件夹；把素材拖到这里就会放进去">
       <span class="fcount">${inside.length}</span>
       <div class="ficon ${thumbs.length ? "" : "empty"}">${thumbs.length ? thumbs.map(a => `<i style="background-image:url('library/${a.thumb}')"></i>`).join("") : "📁"}</div>
       <div class="fname">📁 ${esc(f.name)}</div>
-      <div class="card-actions"><button class="pill small yellow" data-fact="open">打開</button>
-        <button class="pill small" data-fact="rename">改名</button><button class="pill small" data-fact="delete">刪除</button></div></div>`;
+      <div class="card-actions"><button class="pill small yellow" data-fact="open">打开</button>
+        <button class="pill small" data-fact="rename">改名</button><button class="pill small" data-fact="delete">删除</button></div></div>`;
   });
   const cards = items.map(a => {
     const inTray = (state.mode === "ref" || PICTURE_TRAY.has(state.mode)) && state.tray.some(t => t.id === a.id);
-    const slot = state.mode === "frames" ? (a.id === state.first ? "首格" : a.id === state.last ? "尾格" : "") : "";
-    const extra = a.kind === "video" ? ` · ${a.duration}s${a.has_audio ? " · 有聲" : ""}` : "";
+    const slot = state.mode === "frames" ? (a.id === state.first ? "首帧" : a.id === state.last ? "尾帧" : "") : "";
+    const extra = a.kind === "video" ? ` · ${a.duration}s${a.has_audio ? " · 有声" : ""}` : "";
     return `<div class="card ${inTray || slot ? "in-tray" : ""}" data-id="${a.id}" draggable="true">
       <span class="kind ${a.kind}">${KIND_LABEL[a.kind]}</span>${slot ? `<span class="badge-on">${slot}</span>` : ""}
       <div class="thumb" ${thumbStyle(a)}>${a.thumb ? "" : KIND_ICON[a.kind]}</div>
@@ -116,14 +118,14 @@ function renderLibrary() {
       <div class="card-actions">${cardActions(a)}</div></div>`;
   });
   $("#libGrid").innerHTML = folders.concat(cards).join("") ||
-    `<div class="hint">${state.folder ? "資料夾是空的：把素材拖到上面的「🧸 全部素材」以外的資料夾，或在這裡直接上傳" : "素材庫是空的，先上傳一些素材吧"}</div>`;
+    `<div class="hint">${state.folder ? "文件夹是空的：把素材拖到上面的「🧸 全部素材」以外的文件夹，或在这里直接上传" : "素材库是空的，先上传一些素材吧"}</div>`;
 }
 
 async function moveAssets(ids, folder) {
   state.library = await api("api/library/move", { ids, folder });
   renderLibrary();
   const f = state.folders.find(x => x.id === folder);
-  toast(f ? `放進「${f.name}」了 📁` : "移到全部素材了");
+  toast(f ? `放进「${f.name}」了 📁` : "移到全部素材了");
 }
 
 async function folderAction(body) {
@@ -135,14 +137,14 @@ async function folderAction(body) {
 async function uploadFiles(files) {
   for (const f of files) {
     try {
-      toast(`上傳中：${f.name}`);
+      toast(`上传中：${f.name}`);
       const item = await api("api/upload", f, { "X-Filename": encodeURIComponent(f.name), "X-Folder": state.folder || "",
         "Content-Type": "application/octet-stream" });
       state.library.unshift(item);
-    } catch (e) { toast(`${f.name} 上傳失敗：${e.message}`, true); }
+    } catch (e) { toast(`${f.name} 上传失败：${e.message}`, true); }
   }
   renderLibrary();
-  toast("上傳完成 ✨");
+  toast("上传完成 ✨");
 }
 
 // ------------------------------------------------------------ tray + labels (ref mode)
@@ -162,18 +164,18 @@ function renderTray() {
     const a = t.asset;
     const opts = [];
     if (a.kind === "video") {
-      if (!t.extend && a.has_audio) opts.push(`<label><input type="checkbox" data-act="vaudio" ${t.use_audio !== false ? "checked" : ""}>用影片聲音</label>`);
-      opts.push(`<label><input type="checkbox" data-act="extend" ${t.extend ? "checked" : ""}>🧵 延伸這支影片</label>`);
+      if (!t.extend && a.has_audio) opts.push(`<label><input type="checkbox" data-act="vaudio" ${t.use_audio !== false ? "checked" : ""}>用视频声音</label>`);
+      opts.push(`<label><input type="checkbox" data-act="extend" ${t.extend ? "checked" : ""}>🧵 延伸这支视频</label>`);
     }
     return `<div class="chip ${a.kind} ${t.extend ? "extend" : ""}" data-i="${i}">
       <div class="cthumb" ${thumbStyle(a)}>${a.thumb ? "" : KIND_ICON[a.kind]}</div>
-      <div><div class="clabel">${t.extend ? "🧵 延伸來源" : "@" + t.label}</div>
+      <div><div class="clabel">${t.extend ? "🧵 延伸来源" : "@" + t.label}</div>
         <div class="cname" title="${esc(a.name)}">${esc(a.name)}</div>
         ${opts.length ? `<div class="opts">${opts.join("")}</div>` : ""}</div>
-      ${t.extend ? "" : `<button class="x" data-act="insert" title="插入標記">@</button>`}
+      ${t.extend ? "" : `<button class="x" data-act="insert" title="插入标记">@</button>`}
       <button class="x" data-act="remove" title="移除">✕</button>
     </div>`;
-  }).join("") : `<div class="tray-empty">還沒有參考素材～從左邊的素材庫按「＋參考」</div>`;
+  }).join("") : `<div class="tray-empty">还没有参考素材～从左边的素材库按「＋参考」</div>`;
   $("#extendNote").hidden = !state.tray.some(t => t.extend);
   renderHighlight();
   markStale();
@@ -182,10 +184,10 @@ function renderTray() {
 function addToTray(id) {
   if (state.tray.some(t => t.id === id)) return;
   const kind = assetById(id).kind;
-  if (PICTURE_TRAY.has(state.mode) && kind !== "image") return toast("這裡只能用圖片當參考", true);
+  if (PICTURE_TRAY.has(state.mode) && kind !== "image") return toast("这里只能用图片当参考", true);
   const limits = { image: 9, video: 3, audio: 3 };
   if (state.tray.filter(t => assetById(t.id).kind === kind && !t.extend).length >= limits[kind])
-    return toast(`${KIND_LABEL[kind]}最多 ${limits[kind]} 個`, true);
+    return toast(`${KIND_LABEL[kind]}最多 ${limits[kind]} 个`, true);
   state.tray.push({ id, use_audio: true, extend: false });
   renderTray();
   renderLibrary();
@@ -220,7 +222,7 @@ function setExtend(index, on) {
   relabel(() => {
     for (const t of state.tray) t.extend = false;
     target.extend = on;
-  }, () => name + "（延伸來源）");
+  }, () => name + "（延伸来源）");
 }
 
 // ------------------------------------------------------------ frame slots
@@ -231,7 +233,7 @@ function renderSlots() {
     el.classList.toggle("filled", !!a);
     $(".slot-body", el).innerHTML = a
       ? `<img src="library/${a.thumb}" alt=""><button class="pill small x" data-clear="${slot}">✕</button>`
-      : `在素材庫的圖片上按「設為${slot === "first" ? "首格" : "尾格"}」`;
+      : `在素材库的图片上按「设为${slot === "first" ? "首帧" : "尾帧"}」`;
   }
   renderLibrary();
   markStale();
@@ -246,20 +248,20 @@ function setTop(top) {
   if (top === "projects") loadProjectGrid();
 }
 
-// ---------------------------------------------------------------- 📁 專案 (CreativeBox: DramaBox lives at ../project/)
+// ---------------------------------------------------------------- 📁 项目 (CreativeBox: DramaBox lives at ../project/)
 const IN_CREATIVEBOX = location.pathname.startsWith("/create/");
 const projectUrl = hash => "../project/" + (hash ? "#" + hash : "");
 
 async function loadProjectGrid() {
   let works = [];
-  try { works = await (await fetch("../project/api/home")).json(); } catch (e) { return toast("讀不到專案清單：" + e.message, true); }
-  const R = { script: "劇本", video: "影片劇", radio: "廣播劇", avg: "AVG" };
+  try { works = await (await fetch("../project/api/home")).json(); } catch (e) { return toast("读不到项目清单：" + e.message, true); }
+  const R = { script: "剧本", video: "视频剧", radio: "广播剧", avg: "AVG" };
   const media = (id, rel) => `../project/media/${encodeURIComponent(id)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
   $("#projGrid").innerHTML = works.map(w => `<div class="proj-card" data-proj="${esc(w.id)}">
       <div class="pc-cover">${w.cover ? `<img src="${media(w.id, w.cover)}" alt="">` : "🎬"}</div>
       <div class="pc-body"><b>${esc(w.title)}</b><span class="hint">${w.episodes || "?"} 集 · ${new Date(w.updated * 1000).toLocaleDateString()}</span>
         <div class="pc-tags">${w.routes.map(r => `<span>${R[r] || r}</span>`).join("")}</div></div></div>`).join("")
-    + `<div class="proj-card new" data-proj-new="1">＋ 開一部新作品</div>`;
+    + `<div class="proj-card new" data-proj-new="1">＋ 开一部新作品</div>`;
 }
 
 function newProjectFromIdea() {
@@ -288,7 +290,7 @@ function setMode(mode) {
   $("#agentPanel").hidden = !isAgent;
   $("#rewriteBox").hidden = isAgent || !$("#rewriteText").value;
   $("#framesArea").hidden = mode !== "frames";
-  if (!state.busy) $("#btnGenerate").textContent = isImage ? "🖼 生成圖片" : "🎬 生成影片";
+  if (!state.busy) $("#btnGenerate").textContent = isImage ? "🖼 生成图片" : "🎬 生成视频";
   if (state.config) checkRewriter();
   $("#prompt").placeholder = PLACEHOLDER[mode];
   $("#extendNote").hidden = !(mode === "ref" && state.tray.some(t => t.extend));
@@ -348,7 +350,7 @@ function updateMentionMenu() {
     <div class="mi ${i === menu.index ? "active" : ""}" data-i="${i}">
       <div class="cthumb" ${thumbStyle(t.asset)}>${t.asset.thumb ? "" : KIND_ICON[t.asset.kind]}</div>
       <div><b>@${t.label}</b><div class="hint">${esc(t.asset.name)}</div></div></div>`).join("")
-    : `<div class="empty">${state.tray.length ? "沒有符合的素材" : "請先從素材庫「＋參考」加入素材"}</div>`;
+    : `<div class="empty">${state.tray.length ? "没有符合的素材" : "请先从素材库「＋参考」加入素材"}</div>`;
   const pos = caretCoords(ta);
   Object.assign(el.style, { top: pos.top + "px", left: Math.min(pos.left, ta.clientWidth - 240) + "px" });
   el.hidden = false;
@@ -373,7 +375,7 @@ function insertMention(label, replaceFrom) {
 function requestBody() {
   return {
     mode: state.mode, prompt: $("#prompt").value, tray: state.mode === "ref" || state.mode === "image" ? state.tray : [],
-    image_size: state.imageSize,
+    image_size: state.imageSize, video_profile: state.videoProfile || state.config?.config.video_profile || "classic",
     first_id: state.mode === "frames" ? state.first : null, last_id: state.mode === "frames" ? state.last : null,
     seconds: +$("#seconds").value, aspect: state.aspect, resolution: state.resolution, intensity: state.intensity,
     skill: $("#skill").value, seed: $("#seed").value === "" ? null : +$("#seed").value, fast: $("#fastMode").checked,
@@ -389,19 +391,21 @@ function markStale() {
 function setBusy(busy, label) {
   state.busy = busy;
   $("#btnGenerate").disabled = busy;
+  $("#productionMode").disabled = busy;
+  $("#batchCount").disabled = busy;
   $("#btnRewrite").disabled = busy || $("#useRewrite").disabled;
-  $("#btnGenerate").textContent = busy ? label : state.mode === "image" ? "🖼 生成圖片" : "🎬 生成影片";
+  $("#btnGenerate").textContent = busy ? label : state.mode === "image" ? "🖼 生成图片" : "🎬 生成视频";
 }
 
 function validate() {
   const body = requestBody();
-  if (!body.prompt.trim()) throw new Error("請先寫一段描述喔");
-  if (body.mode === "frames" && !body.first_id && !body.last_id) throw new Error("頭尾格模式至少要放一張首格或尾格");
+  if (!body.prompt.trim()) throw new Error("请先写一段描述喔");
+  if (body.mode === "frames" && !body.first_id && !body.last_id) throw new Error("首尾帧模式至少要放一张首帧或尾帧");
   if (body.mode === "ref" || body.mode === "image") {
     const valid = new Set(trayLabels().filter(t => t.label).map(t => t.label));
     for (const m of body.prompt.matchAll(MENTION_RE)) {
       const kind = MENTION_KIND[m[1].toLowerCase()] || MENTION_KIND[m[1]];
-      if (!valid.has(KIND_LABEL[kind] + m[2])) throw new Error(`${m[0]} 沒有對應的參考素材`);
+      if (!valid.has(KIND_LABEL[kind] + m[2])) throw new Error(`${m[0]} 没有对应的参考素材`);
     }
   }
   return body;
@@ -418,7 +422,7 @@ function rewriteTimer(on) {
     const el = (Date.now() - t0) / 1000;
     const pct = Math.min(95, 100 * (1 - Math.exp(-el / expect * 1.6)));
     $(".bar i", box).style.width = pct + "%";
-    $("span", box).textContent = `✨ 改寫中… ${fmtEta(Math.max(0, expect - el))}`;
+    $("span", box).textContent = `✨ 改写中… ${fmtEta(Math.max(0, expect - el))}`;
   };
   tick();
   rewriteTimer.t = setInterval(tick, 500);
@@ -427,8 +431,8 @@ function rewriteTimer(on) {
 async function doRewrite() {
   const body = validate();
   const sig = signature();
-  setBusy(true, "改寫中…");
-  $("#btnRewrite").textContent = "改寫中…";
+  setBusy(true, "改写中…");
+  $("#btnRewrite").textContent = "改写中…";
   rewriteTimer(true);
   try {
     const r = await api("api/rewrite", body);
@@ -442,7 +446,7 @@ async function doRewrite() {
   } finally {
     rewriteTimer(false);
     setBusy(false);
-    $("#btnRewrite").textContent = "改寫預覽";
+    $("#btnRewrite").textContent = "预览改写";
   }
 }
 
@@ -453,10 +457,21 @@ async function doGenerate() {
       body.final_prompt = state.rewriteSig === signature() && $("#rewriteText").value.trim()
         ? $("#rewriteText").value : await doRewrite();
     }
-    setBusy(true, "送出中…");
-    await api("api/generate", body);
-    toast("丟進玩具箱了！🎁");
-    await loadJobs();
+    setBusy(true, "提交中…");
+    const count = Math.max(1, Math.min(8, Number($("#batchCount").value) || 1));
+    let submitted = 0;
+    try {
+      for (let i = 0; i < count; i++) {
+        const seed = body.seed == null ? null : (body.seed + i) % 2**48;
+        await api("api/generate", {...body, seed});
+        submitted++;
+      }
+      toast(`已提交 ${submitted} 个任务，智能调度自动执行。`);
+    } catch (err) {
+      throw new Error(`已提交 ${submitted}/${count} 个任务；${err.message}`);
+    } finally {
+      await loadJobs();
+    }
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -465,12 +480,12 @@ async function doGenerate() {
 }
 
 // ------------------------------------------------------------ jobs
-const STATUS = { queued: "排隊中", running: "生成中", joining: "接回原片", done: "完成", error: "失敗" };
+const STATUS = { queued: "排队中", running: "生成中", joining: "接回原片", done: "完成", error: "失败" };
 const STAGE = {
-  queued: "排隊等 ComfyUI 有空…", prepare: "準備素材、載入模型", draw: "一筆一筆畫出來", low: "先畫出低解析度的動作與構圖",
-  high: "高解析度採樣", decode: "解碼畫面與聲音、存檔", join: "把新片段接回原片",
+  queued: "排队等 ComfyUI 有空…", prepare: "准备素材、载入模型", draw: "一笔一笔画出来", low: "先画出低分辨率的动作与构图",
+  high: "高分辨率采样", decode: "解码画面与声音、存档", join: "把新片段接回原片",
 };
-const INTENSITY = { off: "文戲", low: "動作·低", mid: "動作·中", high: "動作·高" };
+const INTENSITY = { off: "文戏", low: "动作·低", mid: "动作·中", high: "动作·高" };
 
 function viewUrl(v) { return `api/view?filename=${encodeURIComponent(v.filename)}&subfolder=${encodeURIComponent(v.subfolder || "")}&type=${v.type || "output"}`; }
 
@@ -482,7 +497,7 @@ function jobMedia(j) {
   if (j.status === "done" && (j.video || j.full_video)) {
     const tabs = [];
     if (j.full_video) tabs.push(["full", "完整版", `outputs/${j.full_video}`]);
-    if (j.video) tabs.push(["part", j.full_video ? "只看新片段" : "影片", viewUrl(j.video)]);
+    if (j.video) tabs.push(["part", j.full_video ? "只看新片段" : "视频", viewUrl(j.video)]);
     const pick = state.videoTab[j.id] || tabs[0][0];
     const cur = tabs.find(t => t[0] === pick) || tabs[0];
     const cheer = state.cheer?.has(j.id) ? `<img class="cheer" src="static/img/cheer.png" alt="">` : "";
@@ -490,17 +505,18 @@ function jobMedia(j) {
       (tabs.length > 1 ? `<div class="vtabs">${tabs.map(t => `<button data-tab="${t[0]}" class="${t[0] === cur[0] ? "active" : ""}">${t[1]}</button>`).join("")}</div>` : "");
   }
   if (j.status === "error") {
-    return `<div class="stage err"><img src="static/img/oops.png" alt=""><div class="slabel">哎呀，這次沒做出來</div></div>`;
+    return `<div class="stage err"><img src="static/img/oops.png" alt=""><div class="slabel">哎呀，这次没做出来</div></div>`;
   }
   const p = j.progress || { stage: "queued", percent: 0 };
   const color = p.stage === "high" ? "blue" : p.stage === "decode" || p.stage === "join" ? "green" : "";
   return `<div class="stage run"><img src="static/img/mascot.png" alt="">
     <div class="slabel">${STAGE[p.stage] || "生成中"}</div>
     <div class="bar ${color}"><i style="width:${p.percent}%"></i></div>
-    <div class="eta">${p.percent}% · ${fmtEta(p.eta)}${p.live === false ? "（進度監看未連線，時間是估的）" : ""}</div></div>`;
+    <div class="eta">${p.percent}% · ${fmtEta(p.eta)}${p.live === false ? "（进度监看未连接，时间是估的）" : ""}</div></div>`;
 }
 
 async function loadJobs() {
+  loadScheduler();
   let jobs = [];
   try { jobs = await api("api/jobs"); } catch (e) { return schedulePoll(true); }
   state.cheer = state.cheer || new Set();
@@ -524,25 +540,25 @@ function renderJobs() {
     const skill = j.skill ? (state.config?.skills.find(s => s.id === j.skill)?.title || j.skill) : "";
     return `<div class="job" data-id="${j.id}">${jobMedia(j)}<div class="jbody">
       <div class="jmeta"><span class="st ${j.status}">${STATUS[j.status]}</span>
-        <span class="task">${TASK_NAME[j.task] || "參考"}${j.extend ? "＋延伸" : ""}</span>
+        <span class="task">${TASK_NAME[j.task] || "参考"}${j.extend ? "＋延伸" : ""}</span>
         <span>${j.width ? `${j.width}×${j.height}` : `${j.aspect} ${j.resolution}`}</span>
-        ${j.mode === "image" ? `<span>${(j.refs || []).length} 張參考</span>` :
+        ${j.mode === "image" ? `<span>${(j.refs || []).length} 张参考</span>` :
           `<span>${j.seconds}s</span><span>${INTENSITY[j.intensity] || j.intensity}</span>${skill ? `<span>${esc(skill)}</span>` : ""}`}
-        ${j.mode !== "image" ? `<span>${j.video_profile === "quality" ? "極致畫質 BF16" : "經典 INT8"}</span>` : ""}<span>seed ${j.seed}</span><span>${new Date(j.created * 1000).toLocaleString()}</span></div>
+        ${j.mode !== "image" ? `<span>${PRODUCTION_LABEL[j.video_profile] || "历史任务"}</span>` : ""}<span>种子 ${j.seed}</span><span>${new Date(j.created * 1000).toLocaleString()}</span></div>
       <div class="jprompt" title="${esc(j.prompt)}">${esc(j.prompt)}</div>
       ${j.error ? `<div class="error">${esc(j.error)}</div>` : ""}${j.join_error ? `<div class="error">${esc(j.join_error)}</div>` : ""}
       <div class="jactions">
-        <button class="pill small" data-act="reuse">載入設定</button>
-        <button class="pill small" data-act="copy">複製提示詞</button>
-        ${j.status === "done" && j.mode === "image" ? `<button class="pill small blue" data-act="tovideo" title="把這張圖當首格，直接生成影片">🎬 變成影片</button>` : ""}
-        ${j.status === "done" ? `<button class="pill small mint" data-act="tolib">＋加入素材庫</button>` : ""}
+        <button class="pill small" data-act="reuse">载入设置</button>
+        <button class="pill small" data-act="copy">复制提示词</button>
+        ${j.status === "done" && j.mode === "image" ? `<button class="pill small blue" data-act="tovideo" title="把这张图当首帧，直接生成视频">🎬 变成视频</button>` : ""}
+        ${j.status === "done" ? `<button class="pill small mint" data-act="tolib">＋加入素材库</button>` : ""}
         <button class="pill small" data-act="del">移除</button>
       </div></div></div>`;
   });
   const cards = [...list.children].filter(c => c.classList.contains("job"));
   const same = cards.length === html.length && cards.every((c, i) => c.dataset.id === state.jobs[i].id);
   if (!same) {
-    list.innerHTML = html.join("") || `<div class="hint">還沒有作品，寫一段描述按下「生成影片」吧！</div>`;
+    list.innerHTML = html.join("") || `<div class="hint">还没有作品，写一段描述按下「生成视频」吧！</div>`;
     [...list.children].forEach((c, i) => { if (html[i]) c.dataset.html = html[i]; });
     return;
   }
@@ -568,7 +584,12 @@ function reuseJob(job) {
   state.tray = (job.tray || []).filter(t => assetById(t.id));
   state.first = job.first_id && assetById(job.first_id) ? job.first_id : null;
   state.last = job.last_id && assetById(job.last_id) ? job.last_id : null;
-  state.aspect = job.aspect; state.resolution = job.resolution; state.intensity = state.config?.config.video_profile === "quality" ? "off" : job.intensity;
+  state.aspect = job.aspect; state.resolution = job.resolution;
+  const available = state.config?.config.available_profiles || ["classic"];
+  if (job.mode !== "image" && job.video_profile && available.includes(job.video_profile)) state.videoProfile = job.video_profile;
+  else if (job.mode !== "image" && job.video_profile && !available.includes(job.video_profile)) toast("历史任务的模型在当前环境不可用，请重新选择生产模式。", true);
+  state.intensity = state.videoProfile === "classic" ? job.intensity : "off";
+  syncProduction();
   $("#seconds").value = job.seconds; $("#secondsVal").textContent = job.seconds;
   $("#skill").value = job.skill || "";
   $("#seed").value = job.seed;
@@ -578,20 +599,20 @@ function reuseJob(job) {
   $("#rewriteBox").hidden = false;
   state.rewriteSig = signature();
   markStale();
-  toast("已載入這次的設定（含最終提示詞）");
+  toast("已载入这次的设置（含最终提示词）");
 }
 
 // 🖼 → 🎬: the picture becomes the first frame of an I2VA clip. The rewriter sees the picture, so the
 // picture's own description is enough to start from; the current video settings (seconds, intensity) apply.
 async function imageToVideo(job) {
-  toast("把這張圖放進素材庫，當首格…");
+  toast("把这张图放进素材库，当首帧…");
   const item = await api("api/library/from_job", { id: job.id, folder: state.folder });
   if (!assetById(item.id)) state.library.unshift(item);
   state.videoMode = "frames";
   setTop("video");
   state.first = item.id; state.last = null; state.aspect = "auto";
   syncSegs(); renderSlots();
-  $("#prompt").value = "讓這張圖自然地動起來，延續畫面裡的情境：" + job.prompt.replace(MENTION_RE, "").trim();
+  $("#prompt").value = "让这张图自然地动起来，延续画面里的情境：" + job.prompt.replace(MENTION_RE, "").trim();
   renderHighlight();
   // the rewrite switch is off in the picture tab (local provider); wait until it is restored for video,
   // otherwise this clip goes out with the raw Chinese description and H3 reads it aloud / burns subtitles
@@ -599,20 +620,20 @@ async function imageToVideo(job) {
   await doGenerate();
 }
 
-// ------------------------------------------------------------ 🤖 短片 Agent
-const RUN_STATUS = { queued: "排隊中", planning: "規劃中", generating: "生成中", done: "完成", error: "失敗" };
-const SEG_STATUS = { waiting: "等待", rewriting: "改寫提示詞", generating: "生成中", done: "完成" };
+// ------------------------------------------------------------ 🤖 短片智能体
+const RUN_STATUS = { queued: "排队中", planning: "规划中", generating: "生成中", done: "完成", error: "失败" };
+const SEG_STATUS = { waiting: "等待", rewriting: "改写提示词", generating: "生成中", done: "完成" };
 
 async function startAgent() {
   const prompt = $("#prompt").value.trim();
-  if (!prompt) throw new Error("請寫一句你想要的短片");
+  if (!prompt) throw new Error("请写一句你想要的短片");
   const images = state.tray.filter(t => assetById(t.id)?.kind === "image").map(t => t.id);
-  // the planner sees 圖片1..N in tray order, so "@圖片2" in the instruction already means the right picture
+  // the planner sees 图片1..N in tray order, so "@图片2" in the instruction already means the right picture
   await api("api/agent/start", {
     instruction: prompt, images, total: +$("#agentSeconds").value, aspect: state.aspect,
-    resolution: state.resolution, intensity: state.intensity, planner: $("#agentPlanner").value,
+    resolution: state.resolution, intensity: state.intensity, planner: $("#agentPlanner").value, video_profile: state.videoProfile || state.config?.config.video_profile || "classic",
   });
-  toast("開始規劃短片 🤖");
+  toast("开始规划短片 🤖");
   loadRuns();
 }
 
@@ -623,7 +644,7 @@ function runCard(r) {
     const st = (r.segments || [])[i]?.status || "waiting";
     const lines = (s.dialogue || []).filter(d => d.line).map(d => `<div class="line">${esc(d.who)}：「${esc(d.line)}」</div>`).join("");
     return `<div class="aseg"><div><div class="sno">第 ${i + 1} 段</div><div>${s.seconds}s</div><span class="sst ${st}">${SEG_STATUS[st] || st}</span></div>
-      <div>${esc(s.action)}${lines}<div class="hint">結尾：${esc(s.end_state)}</div></div></div>`;
+      <div>${esc(s.action)}${lines}<div class="hint">结尾：${esc(s.end_state)}</div></div></div>`;
   }).join("");
   const fin = r.final?.full_video ? `outputs/${r.final.full_video}` : r.final?.video ? viewUrl(r.final.video) : "";
   return `<div class="run" data-id="${r.id}">
@@ -631,12 +652,12 @@ function runCard(r) {
     ${plan.logline ? `<div class="logline">${esc(plan.logline)}</div>` : ""}
     <div class="rmeta"><span>${RUN_STATUS[r.status] || r.status}</span><span>${r.total} 秒</span><span>${r.aspect} ${r.resolution}</span>
       <span>${r.planner === "gemini" ? "💎 Gemini" : "🧠 本地 MoE"}</span>
-      ${meta ? `<span>規劃 ${meta.seconds} 秒・${meta.rounds} 輪</span>` : ""}</div>
+      ${meta ? `<span>规划 ${meta.seconds} 秒・${meta.rounds} 轮</span>` : ""}</div>
     ${r.error ? `<div class="error">${esc(r.error)}</div>` : ""}
     ${fin ? `<video controls preload="metadata" src="${fin}"></video>` : ""}
     ${segs}
     ${r.status === "planning" || r.status === "generating" ? `<div class="revise"><button class="pill small" data-ract="stop">停止</button></div>` :
-      r.plan ? `<div class="revise"><input placeholder="想改什麼？例：第二段改成下雨，她撐著傘" maxlength="200"><button class="pill small blue" data-ract="revise">✏️ 修改</button></div>` : ""}
+      r.plan ? `<div class="revise"><input placeholder="想改什么？例：第二段改成下雨，她撑着伞" maxlength="200"><button class="pill small blue" data-ract="revise">✏️ 修改</button></div>` : ""}
     <div class="rlog">${(r.log || []).slice(-4).map(l => esc(l[1])).join("<br>")}</div></div>`;
 }
 
@@ -646,7 +667,7 @@ async function loadRuns() {
   let runs = [];
   try { runs = await api("api/agent/runs"); } catch (e) { return; }
   const panel = $("#agentPanel");
-  const html = runs.slice(0, 5).map(runCard).join("") || `<div class="hint">還沒有短片。放幾張參考圖、寫一句話，按「🤖 開始做短片」。</div>`;
+  const html = runs.slice(0, 5).map(runCard).join("") || `<div class="hint">还没有短片。放几张参考图、写一句话，按「🤖 开始做短片」。</div>`;
   // keep a typed revision and a playing video intact: only redraw when something changed
   const el = document.activeElement;
   const typing = panel.contains(el) && el.tagName === "INPUT" && el.value;
@@ -659,22 +680,64 @@ async function loadRuns() {
 // ------------------------------------------------------------ settings
 async function loadConfig() {
   state.config = await api("api/config");
-  const quality = state.config.config.video_profile === "quality";
-  $("#videoQualityLabel").textContent = quality ? "生成品質" : "速度";
-  $("#fastControl").hidden = quality;
-  $("#qualityHint").hidden = !quality;
-  $("#fastMode").disabled = quality;
-  if (quality) $("#fastMode").checked = false;
-  $("#intensityLabel").title = quality ? "極致畫質不套用舊版動作 LoRA" : "";
-  for (const b of $("#intensitySeg").children) b.disabled = quality;
-  if (quality) state.intensity = "off";
+  const cfg = state.config.config;
+  const available = cfg.available_profiles || [cfg.video_profile || "classic"];
+  if (!available.includes(state.videoProfile)) state.videoProfile = cfg.video_profile || available[0];
+  syncProduction();
   $("#skill").innerHTML = `<option value="">不使用</option>` +
     state.config.skills.map(s => `<option value="${s.id}">${esc(s.title)}</option>`).join("");
-  $("#aspectSeg").innerHTML = `<button data-v="auto" title="頭尾格跟著首格、延伸跟著原片；生圖跟著第一張參考圖">自動</button>` +
+  $("#aspectSeg").innerHTML = `<button data-v="auto" title="首尾帧跟着首帧、延伸跟着原片；图片生成跟着第一张参考图">自动</button>` +
     state.config.aspects.map(a => `<button data-v="${a}">${a}</button>`).join("");
   $("#imgSizeSeg").innerHTML = (state.config.image_sizes || []).map(v => `<button data-v="${v}">${v}</button>`).join("");
   syncSegs();
   checkRewriter();
+}
+
+function syncProduction() {
+  if (!state.config) return;
+  const cfg = state.config.config;
+  const available = cfg.available_profiles || [cfg.video_profile || "classic"];
+  const legacy = available.length === 1 && available[0] === "classic";
+  const select = $("#productionMode");
+  if (legacy) {
+    select.innerHTML = '<option value="classic">经典模式</option>';
+  } else {
+    select.innerHTML = ["quality","balanced","speed"].map(p => `<option value="${p}" ${available.includes(p) ? "" : "disabled"}>${PRODUCTION_LABEL[p]}${p==="quality"?" · BF16":p==="balanced"?" · INT8":" · FastH3 Omni"}${available.includes(p)?"":"（当前资源不足）"}</option>`).join("");
+  }
+  select.value = state.videoProfile || cfg.video_profile || available[0];
+  const production = select.value !== "classic";
+  $("#productionHint").textContent = (PRODUCTION_HINT[select.value] || "") + (available.includes("quality") || legacy ? "" : " 当前显存或系统内存不足，极致画质不可用。");
+  $("#videoQualityLabel").textContent = production ? "生产配方" : "速度";
+  $("#fastControl").hidden = production;
+  $("#qualityHint").hidden = !production;
+  $("#qualityHint").textContent = production ? "原生分辨率 · 8 步采样 · 自动调度" : "";
+  $("#fastMode").disabled = production;
+  if (production) $("#fastMode").checked = false;
+  $("#intensityLabel").title = production ? "新模型使用独立生产配方，不叠加旧版动作 LoRA" : "";
+  for (const b of $("#intensitySeg").children) b.disabled = production;
+  if (production) state.intensity = "off";
+  syncSegs();
+}
+
+async function loadScheduler() {
+  const el = $("#schedulerCard");
+  try {
+    const s = await api("api/scheduler");
+    el.hidden = !s.enabled;
+    if (!s.enabled) return;
+    $("#schedulerState").textContent = s.running > 1 ? "并行生成" : s.running ? "自动调度" : "空闲";
+    $("#schedulerRunning").textContent = s.running ?? 0;
+    $("#schedulerQueued").textContent = s.queued ?? 0;
+    $("#schedulerWorkers").textContent = s.workers ?? 1;
+    const g = s.gpu;
+    $("#schedulerGpu").textContent = g ? `显存 ${(g.used/1024).toFixed(1)} / ${(g.total/1024).toFixed(1)} GiB · GPU 利用率 ${g.util}%` : "显卡资源暂不可用，安全串行";
+    $("#schedulerBar").style.width = g?.total ? Math.min(100, Math.round(g.used/g.total*100)) + "%" : "0%";
+    const reasons = {learning_serial:"正在采集首次生成资源数据", idle:"空闲，等待任务", serial:"单任务执行，保护生成质量", serial_safe:"当前资源或历史吞吐不适合并发，自动串行", starting_worker:"正在启动额外推理进程", parallel:"资源充足，双任务并行", waiting_engine:"等待推理引擎就绪"};
+    $("#schedulerReason").textContent = reasons[s.reason] || "根据实时资源自动调度";
+  } catch(e) {
+    $("#schedulerState").textContent = "暂未连接";
+    $("#schedulerReason").textContent = "等待调度服务启动。";
+  }
 }
 
 // The rewriter is optional (Colab can skip its 7 GB download): without it, the switch turns off.
@@ -693,10 +756,10 @@ async function checkRewriter() {
   else if (sw.disabled) sw.checked = true;
   sw.disabled = !ok;
   $("#btnRewrite").disabled = !ok;
-  sw.closest("label").title = ok ? "" : imageLocal ? "圖片的改寫要用 Gemini 或 OpenAI 端點（本地 9B 是影片專用）；Qwen 直接看得懂你的描述"
-    : "沒有安裝本地改寫模型：可以在設定改用 Gemini 或 OpenAI 端點，或直接用你寫的描述生成";
-  const name = { local: "本地小模型", gemini: "Gemini", openai: "OpenAI 端點" }[rw.provider || "local"];
-  sw.closest("label").lastChild.textContent = ` ✨ 提示詞改寫（${name}）`;
+  sw.closest("label").title = ok ? "" : imageLocal ? "图片的改写要用 Gemini 或 OpenAI 端点（本地 9B 是视频专用）；Qwen 直接看得懂你的描述"
+    : "没有安装本地改写模型：可以在设置改用 Gemini 或 OpenAI 端点，或直接用你写的描述生成";
+  const name = { local: "本地小模型", gemini: "Gemini", openai: "OpenAI 端点" }[rw.provider || "local"];
+  sw.closest("label").lastChild.textContent = ` ✨ 提示词改写（${name}）`;
 }
 
 function syncSegs() {
@@ -718,7 +781,7 @@ function showProvider(p) {
 function keyPlaceholder(el, has) {
   el.value = "";
   el.dataset.clear = "";
-  el.placeholder = has ? "已儲存（留空＝繼續使用）" : "貼上 API 金鑰";
+  el.placeholder = has ? "已保存（留空＝继续使用）" : "贴上 API 密钥";
 }
 
 async function openSettings() {
@@ -745,7 +808,7 @@ async function openSettings() {
   $("#cfgUrl").value = c.comfy_url;
   $("#cfgLoras").innerHTML = lora_nodes.map(l => `
     <div class="lora-row"><span class="lname" title="${esc(l.name)}">${esc(l.name)} <span class="hint">×${(+l.strength).toFixed(2)}</span></span>
-      <select data-lora="${l.id}"><option value="drama">文戲（常駐）</option><option value="action" ${c.loras.action.includes(l.id) ? "selected" : ""}>動作</option></select></div>`).join("");
+      <select data-lora="${l.id}"><option value="drama">文戏（常驻）</option><option value="action" ${c.loras.action.includes(l.id) ? "selected" : ""}>动作</option></select></div>`).join("");
   $("#settings").showModal();
 }
 
@@ -758,11 +821,11 @@ function providerForm(p) {
 
 async function verifyProvider(p) {
   const out = $(p === "gemini" ? "#gemResult" : "#oaResult");
-  out.className = "vres"; out.textContent = "連線中…";
+  out.className = "vres"; out.textContent = "连接中…";
   try {
     const r = await api("api/rewriter/test", { provider: p, conf: providerForm(p) });
     out.className = "vres ok";
-    out.textContent = `✅ 端點活著（${(r.ms / 1000).toFixed(1)} 秒，回覆「${r.reply}」）` + (r.models.length ? `，清單抓到 ${r.models.length} 個模型` : "");
+    out.textContent = `✅ 端点活着（${(r.ms / 1000).toFixed(1)} 秒，回覆「${r.reply}」）` + (r.models.length ? `，清单抓到 ${r.models.length} 个模型` : "");
     if (r.models.length) setDatalist(p === "gemini" ? "#gemModels" : "#oaModels", (p === "gemini" ? GEMINI_DEFAULTS : []).concat(r.models));
   } catch (e) {
     out.className = "vres bad"; out.textContent = "❌ " + e.message;
@@ -784,16 +847,16 @@ async function saveSettings() {
   c.loras = { drama: sel.filter(s => s.value === "drama").map(s => s.dataset.lora), action: sel.filter(s => s.value === "action").map(s => s.dataset.lora) };
   await api("api/config", c);
   await loadConfig();
-  toast("設定已儲存");
+  toast("设置已保存");
 }
 
 async function checkComfy() {
   const el = $("#comfyStatus");
   try {
     await api("api/models");
-    el.textContent = "ComfyUI 已連線"; el.className = "pill status ok";
+    el.textContent = "ComfyUI 已连接"; el.className = "pill status ok";
   } catch (e) {
-    el.textContent = "ComfyUI 未連線"; el.className = "pill status bad";
+    el.textContent = "ComfyUI 未连接"; el.className = "pill status bad";
   }
 }
 
@@ -832,7 +895,7 @@ function bind() {
   });
   $("#crumbs").addEventListener("click", e => { if (e.target.dataset.crumb === "root") { state.folder = null; renderLibrary(); } });
   $("#btnNewFolder").addEventListener("click", () => {
-    const name = prompt("資料夾名稱（例：第三晚短劇、角色定裝）", "新資料夾");
+    const name = prompt("文件夹名称（例：第三晚短剧、角色定装）", "新文件夹");
     if (name !== null) folderAction({ action: "create", name }).catch(err => toast(err.message, true));
   });
 
@@ -843,10 +906,11 @@ function bind() {
     const k = e.target.dataset.clearKey;
     if (k) {
       const el = $(k === "gemini" ? "#cfgGemKey" : "#cfgOaKey");
-      el.value = ""; el.dataset.clear = "1"; el.placeholder = "儲存後會刪除已存的金鑰";
+      el.value = ""; el.dataset.clear = "1"; el.placeholder = "保存后会删除已存的密钥";
     }
   });
   for (const id of ["#cfgGemKey", "#cfgOaKey"]) $(id).addEventListener("input", e => (e.target.dataset.clear = ""));
+  $("#productionMode").addEventListener("change", e => { state.videoProfile = e.target.value; syncProduction(); });
   $("#fastMode").addEventListener("change", e => ($("#fastHint").textContent = e.target.checked ? "8 步" : "12 步"));
 
   $("#projGrid").addEventListener("click", e => {
@@ -871,10 +935,10 @@ function bind() {
       const f = state.folders.find(x => x.id === fid);
       if (fact === "open") { state.folder = fid; renderLibrary(); }
       if (fact === "rename") {
-        const name = prompt("新的資料夾名稱", f.name);
+        const name = prompt("新的文件夹名称", f.name);
         if (name) folderAction({ action: "rename", id: fid, name }).catch(err => toast(err.message, true));
       }
-      if (fact === "delete" && confirm(`刪除資料夾「${f.name}」？裡面的素材不會被刪，會移回全部素材。`))
+      if (fact === "delete" && confirm(`删除文件夹「${f.name}」？里面的素材不会被删，会移回全部素材。`))
         folderAction({ action: "delete", id: fid }).catch(err => toast(err.message, true));
       return;
     }
@@ -887,7 +951,7 @@ function bind() {
       state[act] = id;
       renderSlots();
     }
-    if (act === "del" && confirm("確定要從素材庫刪除這個素材？")) {
+    if (act === "del" && confirm("确定要从素材库删除这个素材？")) {
       await api("api/library/delete", { id });
       const i = state.tray.findIndex(t => t.id === id);
       if (i >= 0) removeFromTray(i);
@@ -947,11 +1011,11 @@ function bind() {
     if (!run || !act) return;
     if (act === "revise") {
       const input = e.target.closest(".run").querySelector(".revise input");
-      if (!input.value.trim()) return toast("寫一句想怎麼改", true);
-      api("api/agent/revise", { id: run, message: input.value.trim() }).then(() => { input.value = ""; toast("收到，重新規劃中…"); loadRuns(); })
+      if (!input.value.trim()) return toast("写一句想怎么改", true);
+      api("api/agent/revise", { id: run, message: input.value.trim() }).then(() => { input.value = ""; toast("收到，重新规划中…"); loadRuns(); })
         .catch(err => toast(err.message, true));
     }
-    if (act === "stop") api("api/agent/stop", { id: run }).then(() => toast("會在這一段做完後停下")).catch(err => toast(err.message, true));
+    if (act === "stop") api("api/agent/stop", { id: run }).then(() => toast("会在这一段做完后停下")).catch(err => toast(err.message, true));
   });
 
   $("#jobList").addEventListener("click", async e => {
@@ -962,13 +1026,13 @@ function bind() {
     const act = e.target.dataset.act;
     try {
       if (act === "reuse") reuseJob(job);
-      if (act === "copy") { await navigator.clipboard.writeText(job.final_prompt); toast("已複製"); }
+      if (act === "copy") { await navigator.clipboard.writeText(job.final_prompt); toast("已复制"); }
       if (act === "tolib") {
-        toast("加入素材庫中…");
+        toast("加入素材库中…");
         const item = await api("api/library/from_job", { id: job.id, folder: state.folder });
         state.library.unshift(item);
         renderLibrary();
-        toast("已加入素材庫，可以拿來延伸或當參考 🧵");
+        toast("已加入素材库，可以拿来延伸或当参考 🧵");
       }
       if (act === "tovideo") await imageToVideo(job);
       if (act === "del") { await api("api/jobs/delete", { id: job.id }); loadJobs(); }
