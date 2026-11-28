@@ -12,7 +12,8 @@ sys.path.insert(0, str(ROOT / "toybox"))
 from quality_profile import (QUALITY_MODEL, QUALITY_CLIP, QUALITY_VAE, QUALITY_STEPS,
                              BALANCED_MODEL, FAST_MODEL, FAST_FP8_MODEL,
                              production_spec, production_files, PRODUCTION_MODES)
-from colab_models import file_list, IMAGE_FILES, REWRITER
+from colab_models import file_list, IMAGE_FILES, REWRITER, CLASSIC_FILES, all_cache_files
+from quality_profile import supported_modes
 from adaptive_pool import can_overlap
 
 
@@ -121,6 +122,20 @@ class QualityGraphTest(unittest.TestCase):
             for mode in PRODUCTION_MODES:
                 self.assertTrue(any(Path(f[1]).name == production_spec(mode, blackwell)["model"] for f in files))
 
+    def test_full_drive_cache_independent_of_gpu(self):
+        files = all_cache_files()
+        self.assertEqual(len(files), len(set(files)))
+        self.assertTrue(set(CLASSIC_FILES).issubset(files))
+        self.assertTrue(set(IMAGE_FILES).issubset(files))
+        self.assertIn(REWRITER, files)
+        for blackwell in (True, False):
+            self.assertTrue(set(production_files(blackwell)).issubset(files))
+        self.assertEqual(supported_modes(22, 50.8), ("classic",))
+        self.assertEqual(supported_modes(96, 100), PRODUCTION_MODES)
+        low = file_list(False, modes=supported_modes(22, 50.8))
+        self.assertFalse(any(Path(f[1]).name == QUALITY_MODEL for f in low))
+        self.assertTrue(any(Path(f[1]).name == QUALITY_MODEL for f in files))
+
     def test_concurrency_admission(self):
         sample = {"total": 98304, "used": 25000, "util": 40, "ram_total": 160000, "ram_used": 30000}
         profile = {"gpu": 27000, "ram": 30000, "seconds": 60}
@@ -142,6 +157,14 @@ class QualityGraphTest(unittest.TestCase):
         self.assertIn("使用云盘缓存 = True", setup)
         self.assertIn("安装图片模型 = True", setup)
         self.assertIn("安装提示词改写模型 = True", setup)
+        self.assertIn("补充缺失模型 = False", setup)
+        self.assertIn("prepare_runtime_models", setup)
+        prefetch = json.loads((ROOT / "H3_Model_Download.ipynb").read_text(encoding="utf-8"))
+        self.assertNotIn("accelerator", prefetch["metadata"])
+        prefetch_code = "".join(prefetch["cells"][1]["source"])
+        compile(prefetch_code, "prefetch", "exec")
+        self.assertIn("prefetch_cache", prefetch_code)
+        self.assertNotIn("torch.cuda", prefetch_code)
         self.assertIn("作品保存到云盘 = True", start)
         self.assertIn("H3TOYBOX_AVAILABLE_PROFILES=json.dumps(可用生产模式)", start)
         self.assertIn("H3TOYBOX_ADAPTIVE='1'", start)
