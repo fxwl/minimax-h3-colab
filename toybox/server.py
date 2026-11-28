@@ -2185,9 +2185,17 @@ if __name__ == "__main__":
         from adaptive_pool import AdaptivePool
         import signal
         cfg = load_config()
+        model_cache = None
+        if os.environ.get("H3TOYBOX_MODEL_DRIVE"):
+            from runtime_model_cache import RuntimeModelCache
+            model_cache = RuntimeModelCache(
+                os.environ["H3TOYBOX_COMFY_DIR"], os.environ["H3TOYBOX_MODEL_DRIVE"],
+                enabled=os.environ.get("H3TOYBOX_SMART_LOCAL_CACHE") == "1")
+            model_cache._refresh()
         POOL = AdaptivePool(raw_comfy, cfg["comfy_url"], MONITOR.client_id,
                             os.environ["H3TOYBOX_COMFY_DIR"], cfg["comfy_input_dir"],
-                            os.environ["H3TOYBOX_OUTPUT_DIR"], monitor_worker)
+                            os.environ["H3TOYBOX_OUTPUT_DIR"], monitor_worker,
+                            model_cache=model_cache)
         POOL.start()
         def stop_pool(signum, frame):
             raise SystemExit(0)
