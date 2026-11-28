@@ -468,7 +468,7 @@ async function doGenerate() {
 const STATUS = { queued: "排隊中", running: "生成中", joining: "接回原片", done: "完成", error: "失敗" };
 const STAGE = {
   queued: "排隊等 ComfyUI 有空…", prepare: "準備素材、載入模型", draw: "一筆一筆畫出來", low: "先畫出低解析度的動作與構圖",
-  high: "長出高解析度的細節", decode: "解碼畫面與聲音、存檔", join: "把新片段接回原片",
+  high: "高解析度採樣", decode: "解碼畫面與聲音、存檔", join: "把新片段接回原片",
 };
 const INTENSITY = { off: "文戲", low: "動作·低", mid: "動作·中", high: "動作·高" };
 
@@ -528,7 +528,7 @@ function renderJobs() {
         <span>${j.width ? `${j.width}×${j.height}` : `${j.aspect} ${j.resolution}`}</span>
         ${j.mode === "image" ? `<span>${(j.refs || []).length} 張參考</span>` :
           `<span>${j.seconds}s</span><span>${INTENSITY[j.intensity] || j.intensity}</span>${skill ? `<span>${esc(skill)}</span>` : ""}`}
-        <span>seed ${j.seed}</span><span>${new Date(j.created * 1000).toLocaleString()}</span></div>
+        ${j.mode !== "image" ? `<span>${j.video_profile === "quality" ? "極致畫質 BF16" : "經典 INT8"}</span>` : ""}<span>seed ${j.seed}</span><span>${new Date(j.created * 1000).toLocaleString()}</span></div>
       <div class="jprompt" title="${esc(j.prompt)}">${esc(j.prompt)}</div>
       ${j.error ? `<div class="error">${esc(j.error)}</div>` : ""}${j.join_error ? `<div class="error">${esc(j.join_error)}</div>` : ""}
       <div class="jactions">
@@ -568,7 +568,7 @@ function reuseJob(job) {
   state.tray = (job.tray || []).filter(t => assetById(t.id));
   state.first = job.first_id && assetById(job.first_id) ? job.first_id : null;
   state.last = job.last_id && assetById(job.last_id) ? job.last_id : null;
-  state.aspect = job.aspect; state.resolution = job.resolution; state.intensity = job.intensity;
+  state.aspect = job.aspect; state.resolution = job.resolution; state.intensity = state.config?.config.video_profile === "quality" ? "off" : job.intensity;
   $("#seconds").value = job.seconds; $("#secondsVal").textContent = job.seconds;
   $("#skill").value = job.skill || "";
   $("#seed").value = job.seed;
@@ -659,6 +659,15 @@ async function loadRuns() {
 // ------------------------------------------------------------ settings
 async function loadConfig() {
   state.config = await api("api/config");
+  const quality = state.config.config.video_profile === "quality";
+  $("#videoQualityLabel").textContent = quality ? "生成品質" : "速度";
+  $("#fastControl").hidden = quality;
+  $("#qualityHint").hidden = !quality;
+  $("#fastMode").disabled = quality;
+  if (quality) $("#fastMode").checked = false;
+  $("#intensityLabel").title = quality ? "極致畫質不套用舊版動作 LoRA" : "";
+  for (const b of $("#intensitySeg").children) b.disabled = quality;
+  if (quality) state.intensity = "off";
   $("#skill").innerHTML = `<option value="">不使用</option>` +
     state.config.skills.map(s => `<option value="${s.id}">${esc(s.title)}</option>`).join("");
   $("#aspectSeg").innerHTML = `<button data-v="auto" title="頭尾格跟著首格、延伸跟著原片；生圖跟著第一張參考圖">自動</button>` +
