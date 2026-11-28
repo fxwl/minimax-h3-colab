@@ -11,7 +11,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path, PurePosixPath
-from threading import Lock
+from threading import Lock, Event
 
 GIB = 2 ** 30
 CACHE_NAME = ".h3toybox-runtime-cache"
@@ -83,9 +83,13 @@ class RuntimeModelCache:
         self.cache_ratio = cache_ratio
         self.entries = {}
         self._lock = Lock()
+        self.stopping = Event()
         self._status = {"enabled": self.enabled, "phase": "idle", "name": "", "copied": 0,
                         "size": 0, "evicted": 0, "fallback": 0}
         self._load()
+
+    def cancel(self):
+        self.stopping.set()
 
     def _load(self):
         try:
@@ -322,6 +326,8 @@ class RuntimeModelCache:
         try:
             with source.open("rb") as inp, partial.open("xb") as out:
                 for chunk in iter(lambda: inp.read(8*1024*1024), b""):
+                    if self.stopping.is_set():
+                        raise RuntimeError("模型缓存准备已停止")
                     disk, reserve, budget = self._limits()
                     if disk.free - len(chunk) < reserve or self._used() + len(chunk) > budget:
                         raise OSError("磁盘安全余量不足")
@@ -358,6 +364,8 @@ class RuntimeModelCache:
             if not self._fits(0):
                 self._trim(set(), 0)
             for key in sorted(required, key=lambda k: (not self._local_ok(k), -self.entries[k]["size"], k)):
+                if self.stopping.is_set():
+                    raise RuntimeError("模型缓存准备已停止")
                 self._source(key)
                 if self.enabled and self._local_ok(key):
                     self._link(key, to_local=True)
