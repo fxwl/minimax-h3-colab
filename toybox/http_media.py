@@ -49,6 +49,8 @@ def send_file(handler, path, *, cache_control="private, no-cache"):
     """Open once and stream chunks. HEAD, range, and conditional requests are supported."""
     path = Path(path)
     try:
+        if not path.is_file():
+            raise FileNotFoundError(path)
         file = path.open("rb")
     except (OSError, ValueError):
         handler.send_error(404)
@@ -60,13 +62,25 @@ def send_file(handler, path, *, cache_control="private, no-cache"):
         modified = formatdate(stat.st_mtime, usegmt=True)
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         value = handler.headers.get("If-None-Match", "")
-        if value and ("*" in value.split(",") or etag in [x.strip().removeprefix("W/") for x in value.split(",")]):
+        if value and any(x.strip().removeprefix("W/") in ("*", etag) for x in value.split(",")):
             handler.send_response(304)
             handler.send_header("ETag", etag)
             handler.send_header("Last-Modified", modified)
             handler.send_header("Cache-Control", cache_control)
             handler.end_headers()
             return
+        if not value and handler.headers.get("If-Modified-Since"):
+            try:
+                fresh = int(parsedate_to_datetime(handler.headers["If-Modified-Since"]).timestamp()) >= int(stat.st_mtime)
+            except (TypeError, ValueError, OverflowError):
+                fresh = False
+            if fresh:
+                handler.send_response(304)
+                handler.send_header("ETag", etag)
+                handler.send_header("Last-Modified", modified)
+                handler.send_header("Cache-Control", cache_control)
+                handler.end_headers()
+                return
         range_header = handler.headers.get("Range") if handler.command == "GET" else None
         if not _matches_if_range(handler.headers.get("If-Range"), etag, stat.st_mtime):
             range_header = None
@@ -102,5 +116,6 @@ def send_file(handler, path, *, cache_control="private, no-cache"):
                     break
                 handler.wfile.write(chunk)
                 length -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+        except OSError:
+            # Headers are already sent. Close instead of appending a JSON error to media.
+            handler.close_connection = True
