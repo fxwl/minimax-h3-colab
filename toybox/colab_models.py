@@ -241,31 +241,9 @@ def download_memory():
     return total, available
 
 
-MAX_DOWNLOAD_WORKERS = 6
-DOWNLOAD_ADMISSION_INTERVAL = 2.0
-
-
-def download_cap(total, accelerate):
-    """File downloads are not model inference: don't tier slots by RAM size."""
-    return MAX_DOWNLOAD_WORKERS if accelerate and total > 0 else 1
-
-
-def download_memory_required(total, active):
-    """Live headroom plus conservative startup allowance per active transfer.
-
-    These are admission estimates, not measurements or hard memory limits.
-    Available memory already excludes resident Xet buffers; the extra margin
-    protects against delayed allocations after concurrent transfers start.
-    """
-    reserve = max(2.5 * GIB, min(6 * GIB, total * .15))
-    return int(reserve + .75 * GIB * (active + 1))
-
-
-def can_start_download(total, available, active, accelerate=True):
-    cap = download_cap(total, accelerate)
-    if active >= cap:
-        return False
-    return available >= download_memory_required(total, active)
+# One active hf_hub_download, as in the upstream Toybox notebook.
+# Xet parallelizes the blocks of this file internally.
+MAX_DOWNLOAD_WORKERS = 1
 
 
 def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=True,
@@ -274,13 +252,13 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     """Write checkpoints directly to the mounted Drive, with resumable staging.
 
     No GPU check or ComfyUI dependency. Separate download and archive pools
-    overlap up to six admitted downloads with one serialized Drive writer.
+    overlap one native Xet download with one serialized Drive writer.
     Existing complete Drive files are never deleted. The manifest records byte
     lengths and remote identity; it does not claim full SHA256 verification.
     """
     # The BF16 encoder exceeds the Hub's ordinary HTTP download size limit.
-    # Keep Xet enabled, put its cache on Drive, and use sequential reconstruction
-    # for the mounted filesystem. Notebook entrypoints set these before importing HF.
+    # Keep Xet enabled and use its default transfer/reconstruction settings,
+    # just like upstream. Preserve the cache and staging paths from older releases.
     cache = Path(cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
     staging = cache / ".downloads"
@@ -288,19 +266,19 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     if local_stage is not None:
         local_stage.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HUB_DISABLE_XET"] = "0"
-    os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
+    # Remove the tuning values injected by earlier versions before importing HF.
+    # Keep cache location, authentication and timeout settings unchanged.
+    for key in ("HF_XET_CHUNK_CACHE_SIZE_BYTES", "HF_XET_HIGH_PERFORMANCE",
+                "HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY"):
+        os.environ.pop(key, None)
     os.environ["HF_XET_CACHE"] = str((local_stage or staging) / ".xet-cache")
     total_ram, available_ram = download_memory()
-    workers = download_cap(total_ram, accelerate)
-    # Xet already parallelizes chunks; avoid its high-memory performance mode
-    # when several independent files may be downloading.
-    os.environ["HF_XET_HIGH_PERFORMANCE"] = "0"
+    workers = MAX_DOWNLOAD_WORKERS
     if show_progress:
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
-    print(f"智能流水线：下载上限 {workers} 个，独立云盘归档 1 路；"
+    print(f"原生 Xet：单文件下载（内部数据块并行），独立云盘归档 1 路；"
           f"可用内存 {available_ram/GIB:.1f}/{total_ram/GIB:.1f} GiB；"
           f"本地剩余 {shutil.disk_usage(local_stage or cache).free/GIB:.1f} GiB", flush=True)
-    os.environ["HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY"] = "1"
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
     from huggingface_hub import get_hf_file_metadata, hf_hub_url, hf_hub_download
@@ -456,9 +434,6 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     downloading = {}
     archiving = {}
     first_error = None
-    last_start = 0.0
-    # Avoid filling RAM by launching all workers before Xet allocates buffers.
-    admission_interval = DOWNLOAD_ADMISSION_INTERVAL
     archive_backlog = 4
     progress.start_reporter()
     try:
@@ -513,10 +488,9 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                             enqueue_archive(item, candidate, False)
                             break
 
-                # Admit at most one new download per sampling interval.
-                interval_ok = not downloading or time.monotonic()-last_start >= admission_interval
-                memory_ok = can_start_download(total_ram, available_ram, len(downloading), accelerate)
-                if queue and len(downloading) < workers and interval_ok and memory_ok:
+                # Never overlap HF file transfers. A completed local file can
+                # be archived while the next file downloads.
+                if queue and not downloading:
                     selected = None
                     direct_fallback = None
                     for idx, item in enumerate(queue):
@@ -549,15 +523,12 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                         item = queue.pop(idx)
                         future = downloads.submit(transfer, item, location)
                         downloading[future] = (item, location, amount)
-                        last_start = time.monotonic()
 
                 progress.resources(download_limit=workers,
                                    downloading=len(downloading),
                                    archive_jobs=len(archiving),
                                    total_ram=total_ram,
                                    available_ram=available_ram,
-                                   memory_required=download_memory_required(total_ram, len(downloading)),
-                                   memory_admission=can_start_download(total_ram, available_ram, len(downloading), accelerate),
                                    free_disk=free_disk,
                                    reserved_disk=sum(amount for _, _, amount in downloading.values()),
                                    direct_drive=direct_busy)
@@ -566,8 +537,6 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                 if active:
                     wait(active, timeout=1, return_when=FIRST_COMPLETED)
                 elif queue:
-                    if not memory_ok:
-                        raise RuntimeError(f"当前可用内存 {available_ram/GIB:.1f} GiB，启动下一个下载需保留约 {download_memory_required(total_ram, len(downloading))/GIB:.1f} GiB。已保留所有下载文件，请关闭其他程序后重试。")
                     raise RuntimeError("下载调度无法继续，请检查磁盘及云盘状态。")
         if first_error is not None:
             raise first_error
