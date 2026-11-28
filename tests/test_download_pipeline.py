@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import sys
@@ -15,11 +16,11 @@ import colab_models as models
 
 class DownloadPipelineTests(unittest.TestCase):
     def prefetch(self, root, names, ram, available, downloader, free_disk=None,
-                 accelerate=True, show_progress=False):
+                 accelerate=True, show_progress=False, cleanup=False, **extra):
         hf = types.ModuleType("huggingface_hub")
         hf.hf_hub_url = lambda repo, name: name
         hf.get_hf_file_metadata = lambda *args, **kwargs: types.SimpleNamespace(
-            size=4096, commit_hash="test-revision")
+            size=4096, commit_hash="test-revision", etag=hashlib.sha256(b"x"*4096).hexdigest())
         hf.hf_hub_download = downloader
         with patch.dict(sys.modules, {"huggingface_hub": hf}), \
              patch.object(models, "download_memory",
@@ -32,7 +33,7 @@ class DownloadPipelineTests(unittest.TestCase):
                 root / "drive",
                 files=[("test/repo", name, "diffusion_models") for name in names],
                 accelerate=accelerate, staging_root=root / "stage",
-                show_progress=show_progress)
+                show_progress=show_progress, cleanup_duplicates=cleanup, **extra)
         return paths, output.getvalue()
 
     @staticmethod
@@ -145,6 +146,88 @@ class DownloadPipelineTests(unittest.TestCase):
                 (root / "stage" / "test--repo" / "a.safetensors").read_bytes(),
                 b"x" * 4096)
             self.assertFalse((root / "drive" / "a.safetensors").exists())
+
+
+    def test_recover_cloud_stage_and_delete_only_identical_copies(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "drive"
+            old = cache / ".downloads" / "test--repo" / "a.safetensors"
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"x"*4096)
+            same = cache / "a (1).safetensors"
+            same.write_bytes(b"x"*4096)
+            different = cache / "a (2).safetensors"
+            different.write_bytes(b"y"*4096)
+            other = cache / "unrelated.safetensors"
+            other.write_bytes(b"x"*4096)
+            local = root / "stage" / "test--repo" / "a.safetensors"
+            local.parent.mkdir(parents=True)
+            local.write_bytes(b"x"*4096)
+            def no_download(**kwargs):
+                raise AssertionError("existing complete copy should be reused")
+            paths, _ = self.prefetch(root, ["a.safetensors"], 12.7, 10,
+                                     no_download, cleanup=True)
+            self.assertEqual(paths[0].read_bytes(), b"x"*4096)
+            self.assertFalse(old.exists())
+            self.assertFalse(same.exists())
+            self.assertFalse(local.exists())
+            self.assertEqual(different.read_bytes(), b"y"*4096)
+            self.assertTrue(other.is_file())
+
+    def test_recover_complete_local_before_downloading(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            old = root / "stage" / "test--repo" / "a.safetensors"
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"x"*4096)
+            def no_download(**kwargs):
+                raise AssertionError("must archive the existing local weight")
+            paths, _ = self.prefetch(root, ["a.safetensors"], 12.7, 10,
+                                     no_download, cleanup=True)
+            self.assertEqual(paths[0].read_bytes(), b"x"*4096)
+            self.assertFalse(old.exists())
+            manifest = json.loads((root / "drive" / ".toybox-model-manifest.json").read_text())
+            self.assertEqual(manifest["a.safetensors"]["sha256"], hashlib.sha256(b"x"*4096).hexdigest())
+
+    def test_cleanup_verified_partial_only_and_link_local_comfy_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "drive"
+            cache.mkdir()
+            (cache / "a.safetensors").write_bytes(b"x"*4096)
+            (cache / "a.safetensors.partial").write_bytes(b"x"*17)
+            downloads = root / "stage" / "test--repo" / ".cache" / "huggingface" / "download"
+            downloads.mkdir(parents=True)
+            archived = downloads / "a.safetensors.hash.incomplete"
+            archived.write_bytes(b"x"*17)
+            unarchived = downloads / "b.safetensors.hash.incomplete"
+            unarchived.write_bytes(b"x"*17)
+            comfy = root / "models" / "diffusion_models" / "a.safetensors"
+            comfy.parent.mkdir(parents=True)
+            comfy.write_bytes(b"x"*4096)
+            self.prefetch(root, ["a.safetensors"], 12.7, 10,
+                          lambda **kwargs: self.fail("unexpected download"),
+                          cleanup=True, local_models=root / "models")
+            self.assertFalse(archived.exists())
+            self.assertFalse((cache / "a.safetensors.partial").exists())
+            self.assertTrue(unarchived.exists())
+            self.assertTrue(comfy.is_symlink())
+            self.assertEqual(comfy.read_bytes(), b"x"*4096)
+
+    def test_manifest_failure_preserves_downloaded_local_file(self):
+        original = models._save_manifest
+        def save(cache, manifest):
+            if "a.safetensors" in manifest:
+                raise OSError("simulated manifest failure")
+            return original(cache, manifest)
+        with tempfile.TemporaryDirectory() as temp, patch.object(models, "_save_manifest", save):
+            root = Path(temp)
+            with self.assertRaisesRegex(OSError, "simulated manifest failure"):
+                self.prefetch(root, ["a.safetensors"], 12.7, 10,
+                              lambda **kwargs: self.write_weight(kwargs), cleanup=True)
+            self.assertEqual((root / "stage" / "test--repo" / "a.safetensors").read_bytes(), b"x"*4096)
+            self.assertEqual((root / "drive" / "a.safetensors").read_bytes(), b"x"*4096)
 
 
 if __name__ == "__main__":
