@@ -48,7 +48,23 @@ CONFIG_PATH = DATA / "config.json"
 JOBS_PATH = DATA / "jobs.json"
 FOLDERS_PATH = LIBRARY / "folders.json"
 VIDEO_PROFILE = os.environ.get("H3TOYBOX_VIDEO_PROFILE", "classic")
-STATS_PATH = DATA / ("stats_quality.json" if VIDEO_PROFILE == "quality" else "stats.json")
+AVAILABLE_PROFILES = tuple(json.loads(os.environ.get("H3TOYBOX_AVAILABLE_PROFILES", json.dumps([VIDEO_PROFILE]))))
+BLACKWELL = os.environ.get("H3TOYBOX_BLACKWELL", "1") == "1"
+STATS_PATH = DATA / "stats.json"
+
+
+def video_stats_path(job):
+    profile = job.get("video_profile", "classic")
+    if profile not in ("quality", "balanced", "speed"):
+        return STATS_PATH
+    return DATA / ("stats_" + profile + ("_blackwell" if job.get("blackwell", BLACKWELL) else "_other") + ".json")
+
+
+def select_profile(cfg, req):
+    profile = req.get("video_profile") or cfg.get("video_profile", VIDEO_PROFILE)
+    if profile not in AVAILABLE_PROFILES:
+        raise ValueError("当前运行环境不支持所选生产模式，请选择可用的模式。不会自动降低画质。")
+    return profile
 # API keys are kept apart from the settings, so settings can sync to Drive while keys stay local.
 SECRETS_PATH = Path(os.environ.get("H3TOYBOX_SECRETS") or DATA / "secrets.json")
 PORT = int(os.environ.get("H3TOYBOX_PORT", 8190))
@@ -199,8 +215,10 @@ def load_config():
     saved = load_json(CONFIG_PATH, {})
     saved.pop("guide_path", None)  # H3 Studio's single-guide key
     cfg = deep_merge(copy.deepcopy(DEFAULT_CONFIG), saved)
-    # The active Colab profile is a runtime choice; old Drive settings cannot override it.
+    # Runtime capability is authoritative, but each queued job keeps its chosen profile.
     cfg["video_profile"] = VIDEO_PROFILE
+    cfg["available_profiles"] = list(AVAILABLE_PROFILES)
+    cfg["blackwell"] = BLACKWELL
     secrets = load_json(SECRETS_PATH, {})
     for a, b in API_KEYS:
         if secrets.get(b):
@@ -538,11 +556,12 @@ def learn(job, st):
     if job.get("extend"):
         sample["post"] = max(0.0, sample["post"] - 12 / lin)
     with lock:
-        stats = load_json(STATS_PATH, DEFAULT_STATS)
+        path = video_stats_path(job)
+        stats = load_json(path, DEFAULT_STATS)
         for k, v in sample.items():
             stats[k] = round(stats[k] * 0.6 + v * 0.4, 3) if stats.get("runs") else round(v, 3)
         stats["runs"] = stats.get("runs", 0) + 1
-        save_json(STATS_PATH, stats)
+        save_json(path, stats)
 
 
 # ---------------------------------------------------------------- asset library
@@ -1190,11 +1209,11 @@ def conform(src_path, dest, width, height, has_audio, tail=None):
     subprocess.run(cmd, check=True, capture_output=True)
 
 
-def join_clips(first, second, dest):
+def join_clips(first, second, dest, crf=12):
     cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(first), "-i", str(second), "-filter_complex",
            "[0:a]aresample=48000,aformat=channel_layouts=stereo[a0];[1:a]aresample=48000,aformat=channel_layouts=stereo[a1];"
            "[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[v][a]",
-           "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "12" if VIDEO_PROFILE == "quality" else "17", "-preset", "veryfast",
+           "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dest)]
     subprocess.run(cmd, check=True, capture_output=True)
 
@@ -1284,13 +1303,14 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             bypass(wf, node_id)
         else:
             node["inputs"]["strength_model"] = round(node["inputs"]["strength_model"] * mult, 4)
-    if cfg.get("video_profile") == "quality":
+    if cfg.get("video_profile") in ("quality", "balanced", "speed"):
         from quality_profile import apply_quality_workflow
-        return wf, apply_quality_workflow(wf)
+        return wf, apply_quality_workflow(wf, cfg["video_profile"], cfg.get("blackwell", True))
     return wf, wf[N_SAMPLER]["inputs"]["seed"]
 
 
 def generate(cfg, req):
+    cfg = dict(cfg, video_profile=select_profile(cfg, req))
     mode = req.get("mode", "ref")
     if mode not in ("ref", "frames", "text"):
         raise ValueError("未知的模式")
@@ -1314,22 +1334,28 @@ def generate(cfg, req):
                 tail=cfg["extend"]["tail_seconds"])
         src_job = {"tail_name": tail}
     wf, seed = build_generate(cfg, final_text, chosen, task, req, size, src_job)
-    # Only plain text / keyframe video jobs without reference media or extension
-    # are eligible for measured overlap. Unknown workloads remain exclusive.
+    # All three production profiles are eligible, including BF16, subject to
+    # measured peak RAM/VRAM and throughput. Never downgrade the requested model.
+    # Exact reference assets are part of the budget key. Dependent extensions are exclusive.
     profile = None
-    # Never speculate with two BF16 workers until this profile has GPU validation.
-    quality = cfg.get("video_profile") == "quality"
-    if not quality and task == "T2VA" and not src and not any(chosen.values()):
-        profile = json.dumps([task, size, duration, req.get("fast", True), req.get("intensity", "off")])
+    production = cfg["video_profile"] in ("quality", "balanced", "speed")
+    if not src:
+        refs = [[kind, [item.get("comfy_name", "") for item in chosen.get(kind, [])]]
+                for kind in ("image", "video", "audio")]
+        profile = json.dumps([cfg["video_profile"], wf["192"]["inputs"]["unet_name"],
+                              wf["38"]["inputs"]["clip_name"], wf["36"]["inputs"]["vae_name"],
+                              task, size, duration, wf[N_SCHED]["inputs"]["steps"],
+                              refs, None if production else req.get("intensity", "off")])
     prompt_id = queue_prompt(cfg, wf, profile=profile)
     job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
            "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
            "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
-           "intensity": "off" if quality else req.get("intensity", "off"), "skill": req.get("skill") or "", "tray": req.get("tray", []),
+           "intensity": "off" if production else req.get("intensity", "off"), "skill": req.get("skill") or "", "tray": req.get("tray", []),
            "first_id": req.get("first_id"), "last_id": req.get("last_id"),
-           "video_profile": "quality" if quality else "classic",
-           "fast": False if quality else bool(req.get("fast", True)), "steps": wf[N_SCHED]["inputs"]["steps"],
-           "transition_step": 0 if quality else wf[N_SAMPLER]["inputs"]["transition_step"]}
+           "video_profile": cfg["video_profile"], "blackwell": cfg.get("blackwell", BLACKWELL),
+           "model": wf["192"]["inputs"]["unet_name"],
+           "fast": False if production else bool(req.get("fast", True)), "steps": wf[N_SCHED]["inputs"]["steps"],
+           "transition_step": 0 if production else wf[N_SAMPLER]["inputs"]["transition_step"]}
     if src:
         job["extend"] = {"source_id": src["id"], "source_name": src["name"], "tail": src_job["tail_name"],
                          "has_audio": src.get("has_audio", False)}
@@ -1480,13 +1506,17 @@ def generate_image(cfg, req):
     if not req.get("prompt", "").strip():
         raise ValueError("請先寫一段描述喔")
     if not cfg["image"].get("installed", True):  # Colab: the picture models are an optional download
-        raise ValueError("這台還沒有安裝生圖模型：回到 Colab 第 ② 格勾選「INSTALL_IMAGE」再執行一次，然後重跑 ③")
+        raise ValueError("当前环境未安装图片模型：请回到 Colab 第②步勾选「安装图片模型」，执行后重跑第③步。")
     tagged, refs = image_refs(req, req["prompt"])
     final_text = req.get("final_prompt") or tagged
     w, h = image_dims(req.get("aspect", "auto"), req.get("image_size", "1.3K"), refs)
     seed = req.get("seed")
     seed = int(seed) if seed not in (None, "", -1) else random.randint(0, 2**48)
-    prompt_id = queue_prompt(cfg, image_graph(cfg, final_text, w, h, refs, seed))
+    graph = image_graph(cfg, final_text, w, h, refs, seed)
+    # Image editing may use substantial extra reference memory; keep exact inputs in profile.
+    image_profile = json.dumps(["image", cfg["image"].get("engine", "qwen"), w, h,
+                                [r["comfy_name"] for r in refs], cfg["image"]], sort_keys=True)
+    prompt_id = queue_prompt(cfg, graph, profile=image_profile)
     job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": "image",
            "task": "Edit" if refs else "T2I", "prompt": req["prompt"], "final_prompt": final_text, "seed": seed,
            "aspect": req.get("aspect", "auto"), "image_size": req.get("image_size", "1.3K"), "width": w, "height": h,
@@ -1567,7 +1597,7 @@ def finish_extend(cfg, job):
     full_src = OUTPUTS / f"{job['id']}_src.mp4"
     conform(LIBRARY / src["file"], full_src, job["width"], job["height"], src.get("has_audio"))
     name = f"{job['id']}_full.mp4"
-    join_clips(full_src, part, OUTPUTS / name)
+    join_clips(full_src, part, OUTPUTS / name, {"quality": 12, "balanced": 14, "speed": 16}.get(job.get("video_profile"), 17))
     for p in (part, full_src):
         p.unlink(missing_ok=True)
     (Path(cfg["comfy_input_dir"]) / job["extend"]["tail"]).unlink(missing_ok=True)
@@ -1585,6 +1615,7 @@ def _refresh_jobs(cfg):
     with lock:
         jobs = load_json(JOBS_PATH, [])
     pending = [j for j in jobs if j["status"] in ("queued", "running", "joining")]
+    joining = []
     if pending:
         try:
             q = comfy(cfg, "/queue")
@@ -1595,7 +1626,7 @@ def _refresh_jobs(cfg):
             if job["status"] == "joining":
                 continue
             if POOL is not None and not POOL.known(job["id"]):
-                job.update(status="error", error="Runtime restarted; reload settings to retry.")
+                job.update(status="error", error="运行环境已重启，请载入任务设置后重新提交。")
                 continue
             entry = history_entry(cfg, job["id"])
             if entry and job.get("mode") == "image":
@@ -1610,15 +1641,15 @@ def _refresh_jobs(cfg):
                 continue
             if entry:
                 st = job_snapshot(job["id"])
-                if st:
-                    learn(job, st)
                 if entry["status"].get("status_str") == "error":
                     job.update(status="error", error=execution_error(entry))
                     continue
+                if st:
+                    learn(job, st)
                 job.update(video=saved_video(entry), finished=time.time())
                 if job.get("extend") and job["video"]:
                     job["status"] = "joining"
-                    threading.Thread(target=join_worker, args=(cfg, dict(job)), daemon=True).start()
+                    joining.append(dict(job))
                 else:
                     job["status"] = "done"
             elif job["id"] in running:
@@ -1630,10 +1661,12 @@ def _refresh_jobs(cfg):
             stored.update({j["id"]: j for j in pending if j["id"] in stored})
             jobs = sorted(stored.values(), key=lambda j: -j["created"])
             save_json(JOBS_PATH, jobs)
-    stats = load_json(STATS_PATH, DEFAULT_STATS)
+        for job in joining:
+            threading.Thread(target=join_worker, args=(cfg, job), daemon=True).start()
     for job in jobs:
         if job["status"] in ("queued", "running"):
             est = image_estimate if job.get("mode") == "image" else estimate
+            stats = load_json(STATS_PATH if job.get("mode") == "image" else video_stats_path(job), DEFAULT_STATS)
             stage, percent, eta = est(job, job_snapshot(job["id"]), stats)
             job["progress"] = {"stage": stage, "percent": percent, "eta": round(eta) if eta is not None else None,
                                "live": MONITOR.connected}
@@ -1873,6 +1906,7 @@ def agent_worker(cfg, run_id, start=0, revise=None):
         run = next(r for r in agent_runs() if r["id"] == run_id)
         cfg = copy.deepcopy(cfg)
         cfg["agent"]["provider"] = run.get("planner") or cfg["agent"]["provider"]
+        cfg["video_profile"] = select_profile(cfg, run)
         if revise is not None or not run.get("plan"):
             agent_update(run_id, status="planning")
             plan, meta = agent_plan(cfg, run, revise)
@@ -1898,7 +1932,7 @@ def agent_worker(cfg, run_id, start=0, revise=None):
                 tray.append({"id": prev_asset, "use_audio": True, "extend": True})
             req = {"mode": "ref", "prompt": segment_prompt(plan, k), "tray": tray, "seconds": seg["seconds"],
                    "aspect": run["aspect"], "resolution": run["resolution"], "intensity": run.get("intensity", "off"),
-                   "skill": run.get("skill", ""), "fast": True, "seed": None}
+                   "skill": run.get("skill", ""), "video_profile": cfg["video_profile"], "fast": True, "seed": None}
             segs = agent_runs_get(run_id)["segments"]
             segs[k] = {"status": "rewriting", "prompt": req["prompt"]}
             agent_update(run_id, segments=segs)
@@ -1926,6 +1960,7 @@ def agent_runs_get(run_id):
 
 
 def agent_start(cfg, b):
+    video_profile = select_profile(cfg, b)
     images = [i for i in b.get("images", []) if asset(i)["kind"] == "image"]
     if not b.get("instruction", "").strip():
         raise ValueError("請寫一句你想要的短片")
@@ -1937,7 +1972,7 @@ def agent_start(cfg, b):
     run = {"id": run_id, "created": time.time(), "status": "queued", "instruction": b["instruction"], "images": images,
            "total": total, "aspect": b.get("aspect", "9:16") if b.get("aspect") != "auto" else "9:16",
            "resolution": b.get("resolution", "720P"), "intensity": b.get("intensity", "off"), "skill": b.get("skill", ""),
-           "chain": bool(b.get("chain", True)), "folder": folder,
+           "chain": bool(b.get("chain", True)), "folder": folder, "video_profile": video_profile,
            "planner": b.get("planner") if b.get("planner") in ("openai", "gemini") else cfg["agent"]["provider"], "log": []}
     with AGENT_LOCK:
         runs = agent_runs()
