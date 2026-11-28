@@ -700,13 +700,13 @@ function syncProduction() {
   const legacy = available.length === 1 && available[0] === "classic";
   const select = $("#productionMode");
   if (legacy) {
-    select.innerHTML = '<option value="classic">经典模式</option>';
+    select.innerHTML = '<option value="classic">低显存兼容 · PRISM INT8</option>';
   } else {
     select.innerHTML = ["quality","balanced","speed"].map(p => `<option value="${p}" ${available.includes(p) ? "" : "disabled"}>${PRODUCTION_LABEL[p]}${p==="quality"?" · BF16":p==="balanced"?" · INT8":" · FastH3 Omni"}${available.includes(p)?"":"（当前资源不足）"}</option>`).join("");
   }
   select.value = state.videoProfile || cfg.video_profile || available[0];
   const production = select.value !== "classic";
-  $("#productionHint").textContent = (PRODUCTION_HINT[select.value] || "") + (available.includes("quality") || legacy ? "" : " 当前显存或系统内存不足，极致画质不可用。");
+  $("#productionHint").textContent = (PRODUCTION_HINT[select.value] || "") + (legacy ? " 当前为低显存兼容模式，未下载高显存模型。" : available.includes("quality") ? "" : " 当前环境只安装可用模式。 ");
   $("#videoQualityLabel").textContent = production ? "生产配方" : "速度";
   $("#fastControl").hidden = production;
   $("#qualityHint").hidden = !production;
