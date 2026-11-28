@@ -44,13 +44,14 @@ class DownloadPipelineTests(unittest.TestCase):
 
     def test_live_memory_admission(self):
         gib = models.GIB
-        self.assertEqual(models.download_cap(8 * gib, True), 1)
-        self.assertEqual(models.download_cap(12.7 * gib, True), 2)
-        self.assertEqual(models.download_cap(24 * gib, True), 3)
-        self.assertFalse(models.can_start_download(12.7 * gib, 4 * gib, 1))
-        self.assertTrue(models.can_start_download(12.7 * gib, 8 * gib, 1))
-        self.assertFalse(models.can_start_download(24 * gib, 7 * gib, 2))
-        self.assertTrue(models.can_start_download(24 * gib, 9 * gib, 2))
+        for ram in (8, 12.7, 24, 64):
+            self.assertEqual(models.download_cap(ram * gib, True), 6)
+        self.assertEqual(models.download_cap(0, True), 1)
+        self.assertFalse(models.can_start_download(12.7 * gib, 3 * gib, 1))
+        self.assertTrue(models.can_start_download(12.7 * gib, 8 * gib, 4))
+        self.assertTrue(models.can_start_download(12.7 * gib, 9.7 * gib, 5))
+        self.assertFalse(models.can_start_download(12.7 * gib, 6 * gib, 5))
+        self.assertFalse(models.can_start_download(12.7 * gib, 10 * gib, 6))
         self.assertEqual(models.download_cap(24 * gib, False), 1)
 
     def test_download_and_archive_overlap_with_one_download_slot(self):
@@ -73,17 +74,19 @@ class DownloadPipelineTests(unittest.TestCase):
             return self.write_weight(kwargs)
 
         with tempfile.TemporaryDirectory() as temp, \
-             patch.object(models.DownloadProgress, "change", change):
+             patch.object(models.DownloadProgress, "change", change), \
+             patch.object(models, "MAX_DOWNLOAD_WORKERS", 1):
             paths, _ = self.prefetch(Path(temp), ["a.safetensors", "b.safetensors"],
                                      8, 6, download)
             self.assertTrue(all(p.read_bytes() == b"x" * 4096 for p in paths))
             self.assertTrue(next_download_started.is_set())
             self.assertFalse(list((Path(temp) / "stage").rglob("*.safetensors")))
 
-    def test_two_and_three_downloads(self):
-        for ram, available, count in [(12.7, 10.7, 2), (24, 20, 3)]:
-            with self.subTest(ram=ram), tempfile.TemporaryDirectory() as temp:
-                barrier = threading.Barrier(count, timeout=12)
+    def test_live_memory_allows_six_downloads_without_high_ram(self):
+        for ram, available, count in [(12.7, 9.7, 6), (24, 20, 6)]:
+            with self.subTest(ram=ram), tempfile.TemporaryDirectory() as temp, \
+                 patch.object(models, "DOWNLOAD_ADMISSION_INTERVAL", .01):
+                barrier = threading.Barrier(count, timeout=15)
                 lock = threading.Lock()
                 active = 0
                 peak = 0
