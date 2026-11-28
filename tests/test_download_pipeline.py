@@ -42,17 +42,19 @@ class DownloadPipelineTests(unittest.TestCase):
         target.write_bytes(b"x" * 4096)
         return str(target)
 
-    def test_live_memory_admission(self):
-        gib = models.GIB
-        for ram in (8, 12.7, 24, 64):
-            self.assertEqual(models.download_cap(ram * gib, True), 6)
-        self.assertEqual(models.download_cap(0, True), 1)
-        self.assertFalse(models.can_start_download(12.7 * gib, 3 * gib, 1))
-        self.assertTrue(models.can_start_download(12.7 * gib, 8 * gib, 4))
-        self.assertTrue(models.can_start_download(12.7 * gib, 9.7 * gib, 5))
-        self.assertFalse(models.can_start_download(12.7 * gib, 6 * gib, 5))
-        self.assertFalse(models.can_start_download(12.7 * gib, 10 * gib, 6))
-        self.assertEqual(models.download_cap(24 * gib, False), 1)
+    def test_default_xet_settings(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+                "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0",
+                "HF_XET_HIGH_PERFORMANCE": "0",
+                "HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY": "1"}):
+            def download(**kwargs):
+                self.assertEqual(os.environ["HF_HUB_DISABLE_XET"], "0")
+                for key in ("HF_XET_CHUNK_CACHE_SIZE_BYTES", "HF_XET_HIGH_PERFORMANCE",
+                            "HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY"):
+                    self.assertNotIn(key, os.environ)
+                return self.write_weight(kwargs)
+            self.prefetch(Path(temp), ["a.safetensors"], 12.7, 10, download)
 
     def test_download_and_archive_overlap_with_one_download_slot(self):
         archive_started = threading.Event()
@@ -82,30 +84,27 @@ class DownloadPipelineTests(unittest.TestCase):
             self.assertTrue(next_download_started.is_set())
             self.assertFalse(list((Path(temp) / "stage").rglob("*.safetensors")))
 
-    def test_live_memory_allows_six_downloads_without_high_ram(self):
-        for ram, available, count in [(12.7, 9.7, 6), (24, 20, 6)]:
-            with self.subTest(ram=ram), tempfile.TemporaryDirectory() as temp, \
-                 patch.object(models, "DOWNLOAD_ADMISSION_INTERVAL", .01):
-                barrier = threading.Barrier(count, timeout=15)
+    def test_only_one_active_file_download(self):
+        import time
+        for ram in (12.7, 64):
+            with self.subTest(ram=ram), tempfile.TemporaryDirectory() as temp:
                 lock = threading.Lock()
                 active = 0
                 peak = 0
-
                 def download(**kwargs):
                     nonlocal active, peak
                     with lock:
                         active += 1
                         peak = max(peak, active)
                     try:
-                        barrier.wait()
+                        time.sleep(.05)
                         return self.write_weight(kwargs)
                     finally:
                         with lock:
                             active -= 1
-
-                names = [f"{i}.safetensors" for i in range(count)]
-                paths, _ = self.prefetch(Path(temp), names, ram, available, download)
-                self.assertEqual(peak, count)
+                names = [f"{i}.safetensors" for i in range(6)]
+                paths, _ = self.prefetch(Path(temp), names, ram, ram - 2, download)
+                self.assertEqual(peak, 1)
                 self.assertTrue(all(p.stat().st_size == 4096 for p in paths))
                 manifest = json.loads((Path(temp) / "drive" /
                                        ".toybox-model-manifest.json").read_text())
