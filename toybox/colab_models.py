@@ -215,13 +215,54 @@ def _record_matches(record, repo, name, cached):
             and valid(cached, record["size"]))
 
 
+def download_memory():
+    """Return physical/cgroup memory budget and currently available bytes."""
+    try:
+        values = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, value = line.split(":", 1)
+            if key in ("MemTotal", "MemAvailable"):
+                values[key] = int(value.split()[0]) * 1024
+        total, available = values["MemTotal"], values["MemAvailable"]
+    except (OSError, ValueError, KeyError):
+        return 0, 0
+    # In a container, the host memory figures may exceed the kernel's limit.
+    try:
+        root = Path("/sys/fs/cgroup")
+        limit = int((root / "memory.max").read_text().strip())
+        current = int((root / "memory.current").read_text().strip())
+        stats = dict(line.split() for line in (root / "memory.stat").read_text().splitlines())
+        if 0 < limit < (1 << 60):
+            total = min(total, limit)
+            reclaimable = int(stats.get("inactive_file", 0))
+            available = min(available, max(0, limit-current+reclaimable))
+    except (OSError, ValueError):
+        pass
+    return total, available
+
+
+def download_cap(total, accelerate):
+    """Conservative ceiling; actual admissions also check live free memory."""
+    if not accelerate:
+        return 1
+    return 3 if total >= 20 * GIB else 2 if total >= 10 * GIB else 1
+
+
+def can_start_download(total, available, active, accelerate=True):
+    cap = download_cap(total, accelerate)
+    if active >= cap:
+        return False
+    # Retain headroom for the OS, Xet buffers and one Drive writer.
+    return available >= (2.5, 5.5, 8.0)[active] * GIB
+
+
 def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=True,
                    local_models=None, download_missing=True, accelerate=False,
                    staging_root=None, show_progress=False):
     """Write checkpoints directly to the mounted Drive, with resumable staging.
 
-    No GPU check or ComfyUI dependency. Optional bounded local staging overlaps
-    one download with one Drive copy; otherwise download directly to Drive.
+    No GPU check or ComfyUI dependency. Separate download and archive pools
+    overlap up to three admitted downloads with one serialized Drive writer.
     Existing complete Drive files are never deleted. The manifest records byte
     lengths and remote identity; it does not claim full SHA256 verification.
     """
@@ -237,20 +278,16 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     os.environ["HF_HUB_DISABLE_XET"] = "0"
     os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
     os.environ["HF_XET_CACHE"] = str((local_stage or staging) / ".xet-cache")
-    try:
-        ram = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines()
-                       if x.startswith("MemAvailable:"))) / 2**20
-    except (OSError, ValueError, StopIteration):
-        ram = 0
-    workers = 2 if accelerate and ram >= 24 else 1
-    # Xet already downloads chunks concurrently. Avoid combining two file
-    # workers with maximum-bandwidth/high-memory Xet settings.
-    high_performance = accelerate and workers == 1 and ram >= 64
-    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1" if high_performance else "0"
+    total_ram, available_ram = download_memory()
+    workers = download_cap(total_ram, accelerate)
+    # Xet already parallelizes chunks; avoid its high-memory performance mode
+    # when several independent files may be downloading.
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "0"
     if show_progress:
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
-    if accelerate:
-        print(f"智能并发：最多 {workers} 个文件任务，自动按磁盘容量调度；本地剩余 {shutil.disk_usage(local_stage).free/GIB:.1f} GiB", flush=True)
+    print(f"智能流水线：下载上限 {workers} 个，独立云盘归档 1 路；"
+          f"可用内存 {available_ram/GIB:.1f}/{total_ram/GIB:.1f} GiB；"
+          f"本地剩余 {shutil.disk_usage(local_stage or cache).free/GIB:.1f} GiB", flush=True)
     os.environ["HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY"] = "1"
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
@@ -344,61 +381,59 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         except OSError:
             return True
 
-    def process(item, location, candidate=None):
+    def transfer(item, location):
         repo, name, _, cached, size, revision = item
+        use_local = location == "local"
+        repo_stage = (local_stage if use_local else staging) / repo.replace("/", "--")
+        repo_stage.mkdir(parents=True, exist_ok=True)
+
+        def download():
+            progress.change(cached.name, "downloading", done=0)
+            print(f"{'高速下载到本地' if use_local else '继续或直接下载到云盘'}：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
+            if size >= 50_000_000_000:
+                try:
+                    import hf_xet
+                    from huggingface_hub import constants
+                    if constants.HF_HUB_DISABLE_XET:
+                        raise RuntimeError("Xet 已被禁用，请重新运行最新版 Notebook。")
+                except ImportError as exc:
+                    raise RuntimeError("大于 50GB 的模型需要 hf_xet。") from exc
+            kwargs = {}
+            if show_progress:
+                kwargs["tqdm_class"] = progress.bar_class(cached.name)
+            started = time.monotonic()
+            got = Path(hf_hub_download(repo_id=repo, filename=name, revision=revision,
+                                       local_dir=str(repo_stage), token=token,
+                                       cache_dir=str((local_stage if use_local else staging) / ".hub-cache"),
+                                       **kwargs))
+            if not valid(got, size):
+                raise RuntimeError(f"下载不完整：{name}；重新运行可继续。")
+            progress.change(cached.name, done=size)
+            print(f"下载就绪：{cached.name}，平均 {size/max(.01,time.monotonic()-started)/1e6:.1f} MB/s（含缓存）", flush=True)
+            return got
+
         try:
-            if candidate is not None:
-                archive(candidate, cached, size, False)
-                return
-            use_local = location == "local"
-            repo_stage = (local_stage if use_local else staging) / repo.replace("/", "--")
-            repo_stage.mkdir(parents=True, exist_ok=True)
-            def transfer():
-                progress.change(cached.name, "downloading", done=0)
-                print(f"{'高速下载到本地' if use_local else '继续或直接下载到云盘'}：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
-                if size >= 50_000_000_000:
-                    try:
-                        import hf_xet
-                        from huggingface_hub import constants
-                        if constants.HF_HUB_DISABLE_XET:
-                            raise RuntimeError("Xet 已被禁用，请重新运行最新版 Notebook。")
-                    except ImportError as exc:
-                        raise RuntimeError("大于 50GB 的模型需要 hf_xet。") from exc
-                kwargs = {}
-                if show_progress:
-                    kwargs["tqdm_class"] = progress.bar_class(cached.name)
-                started = time.monotonic()
-                got = Path(hf_hub_download(repo_id=repo, filename=name, revision=revision,
-                                           local_dir=str(repo_stage), token=token,
-                                           cache_dir=str((local_stage if use_local else staging) / ".hub-cache"),
-                                           **kwargs))
-                if not valid(got, size):
-                    raise RuntimeError(f"下载不完整：{name}；重新运行可继续。")
-                progress.change(cached.name, done=size)
-                print(f"下载就绪：{cached.name}，平均 {size/max(.01,time.monotonic()-started)/1e6:.1f} MB/s（含缓存）", flush=True)
-                return got
             if use_local:
-                got = transfer()
-                archive(got, cached, size, True)
-            else:
-                progress.change(cached.name, "waiting_drive")
-                # One Drive writer at a time, including direct downloads.
-                with drive_lock:
-                    got = transfer()
-                    if cached.exists():
-                        if not valid(cached, size):
-                            raise RuntimeError(f"同名模型发生冲突：{cached}")
-                    else:
-                        got.replace(cached)
-                    progress.change(cached.name, "verifying", archive=size)
+                # Release this download slot as soon as the file is ready.
+                # The coordinator transfers ownership to the independent archive pool.
+                got = download()
+                progress.change(cached.name, "waiting_archive", done=size)
+                return got
+            progress.change(cached.name, "waiting_drive")
+            # Direct downloads and copies share a single writer lane.
+            with drive_lock:
+                got = download()
+                if cached.exists():
+                    if not valid(cached, size):
+                        raise RuntimeError(f"同名模型发生冲突：{cached}")
+                else:
+                    got.replace(cached)
+                progress.change(cached.name, "verifying", archive=size)
+                return None
         except Exception as exc:
             progress.change(cached.name, "error")
             raise RuntimeError(f"模型处理失败：{repo}/{name}；{type(exc).__name__}。已完成文件保留，请查看原始异常后重试。") from exc
 
-    # Two independent file jobs at most, with one serialized Drive write lane.
-    # Reserve the full size of every admitted local job until it completes.
-    # This intentionally double-counts already written active bytes: safer than
-    # oversubscribing the disk when two Xet jobs allocate simultaneously.
     queue = []
     for item in plan:
         if valid(item[3], item[4]):
@@ -406,59 +441,120 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
             progress.change(item[3].name, "cached")
         else:
             queue.append(item)
-    active = {}
+    downloading = {}
+    archiving = {}
     first_error = None
+    last_start = 0.0
+    # Avoid filling RAM by launching all workers before Xet allocates buffers.
+    admission_interval = 1.5
+    archive_backlog = 4
     progress.start_reporter()
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            while queue or active:
-                for future in list(active):
+        with ThreadPoolExecutor(max_workers=workers) as downloads, ThreadPoolExecutor(max_workers=1) as archives:
+            def enqueue_archive(item, source, remove_local):
+                progress.change(item[3].name, "waiting_archive", done=item[4])
+                future = archives.submit(archive, source, item[3], item[4], remove_local)
+                archiving[future] = item
+
+            while queue or downloading or archiving:
+                # The main coordinator is the only manifest writer.
+                for future in list(archiving):
                     if future.done():
-                        item, _, _ = active.pop(future)
+                        item = archiving.pop(future)
                         try:
                             future.result()
                             record(item)
                         except Exception as exc:
                             first_error = first_error or exc
                             progress.change(item[3].name, "error")
+                for future in list(downloading):
+                    if future.done():
+                        item, location, _ = downloading.pop(future)
+                        try:
+                            source = future.result()
+                            if location == "local":
+                                enqueue_archive(item, source, True)
+                            else:
+                                record(item)
+                        except Exception as exc:
+                            first_error = first_error or exc
+                            progress.change(item[3].name, "error")
                 if first_error is not None:
                     queue.clear()
-                while queue and len(active) < workers:
-                    reserved = sum(amount for _, _, amount in active.values())
-                    drive_busy = any(location != "local" for _, location, _ in active.values())
+
+                total_ram, available_ram = download_memory()
+                free_disk = shutil.disk_usage(local_stage or cache).free
+                # The full size of in-progress local downloads is reserved.
+                # Completed files waiting for archive already occupy disk and
+                # are reflected in disk_usage, so do not reserve them again.
+                reserved = sum(amount for _, _, amount in downloading.values())
+                direct_busy = any(location == "drive" for _, location, _ in downloading.values())
+
+                # Reuse intact existing ComfyUI weights without consuming a
+                # download slot. Limit the independent archive queue.
+                if queue and len(archiving) < archive_backlog:
+                    for idx, item in enumerate(queue):
+                        _, _, folder, cached, size, _ = item
+                        candidate = Path(local_models) / folder / cached.name if local_models else None
+                        if valid(candidate, size):
+                            queue.pop(idx)
+                            enqueue_archive(item, candidate, False)
+                            break
+
+                # Admit at most one new download per sampling interval.
+                interval_ok = not downloading or time.monotonic()-last_start >= admission_interval
+                memory_ok = can_start_download(total_ram, available_ram, len(downloading), accelerate)
+                if queue and len(downloading) < workers and interval_ok and memory_ok:
                     selected = None
+                    direct_fallback = None
                     for idx, item in enumerate(queue):
                         repo, name, folder, cached, size, _ = item
                         candidate = Path(local_models) / folder / cached.name if local_models else None
                         if valid(candidate, size):
-                            if not drive_busy:
-                                selected = (idx, "archive", candidate, 0)
-                                break
                             continue
                         drive_stage = staging / repo.replace("/", "--")
-                        # An old direct download takes precedence, preserving its
-                        # resumable partial state. Otherwise prefer local staging.
-                        if local_stage is not None and not existing_drive_stage(drive_stage, name):
+                        if existing_drive_stage(drive_stage, name):
+                            # Resume an old Drive download in place when the
+                            # writer lane is free; otherwise look for local work.
+                            if not direct_busy and not archiving:
+                                selected = (idx, "drive", 0)
+                                break
+                            continue
+                        if local_stage is not None and len(archiving) < archive_backlog:
                             staged = local_stage / repo.replace("/", "--") / name
                             need = 0 if valid(staged, size) else size
-                            if shutil.disk_usage(local_stage).free >= reserve + reserved + need:
-                                selected = (idx, "local", None, need)
+                            if free_disk >= reserve + reserved + need:
+                                selected = (idx, "local", need)
                                 break
-                        # If local space is temporarily occupied, do not start
-                        # another huge direct write; try smaller work or wait.
-                        if not drive_busy and not any(loc == "local" for _, loc, _ in active.values()):
-                            selected = (idx, "drive", None, 0)
-                            break
+                        # Do not send a huge file to Drive just because the
+                        # SSD is temporarily occupied by in-flight jobs.
+                        if not direct_busy and not archiving and not downloading and direct_fallback is None:
+                            direct_fallback = (idx, "drive", 0)
                     if selected is None:
-                        break
-                    idx, location, candidate, amount = selected
-                    item = queue.pop(idx)
-                    future = pool.submit(process, item, location, candidate)
-                    active[future] = (item, location, amount)
+                        selected = direct_fallback
+                    if selected is not None:
+                        idx, location, amount = selected
+                        item = queue.pop(idx)
+                        future = downloads.submit(transfer, item, location)
+                        downloading[future] = (item, location, amount)
+                        last_start = time.monotonic()
+
+                progress.resources(download_limit=workers,
+                                   downloading=len(downloading),
+                                   archive_jobs=len(archiving),
+                                   total_ram=total_ram,
+                                   available_ram=available_ram,
+                                   free_disk=free_disk,
+                                   reserved_disk=sum(amount for _, _, amount in downloading.values()),
+                                   direct_drive=direct_busy)
+
+                active = tuple(downloading) + tuple(archiving)
                 if active:
-                    wait(tuple(active), timeout=1, return_when=FIRST_COMPLETED)
+                    wait(active, timeout=1, return_when=FIRST_COMPLETED)
                 elif queue:
-                    raise RuntimeError("下载调度无法继续，请检查磁盘空间。")
+                    if not memory_ok:
+                        raise RuntimeError("当前可用内存不足 2.5 GiB，已保留所有下载文件。请关闭其他程序后重试。")
+                    raise RuntimeError("下载调度无法继续，请检查磁盘及云盘状态。")
         if first_error is not None:
             raise first_error
     finally:
