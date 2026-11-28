@@ -33,6 +33,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import av
+
+POOL = None
 from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent
@@ -254,15 +256,25 @@ def restore_inputs(cfg):
 
 # ---------------------------------------------------------------- ComfyUI client
 
-def comfy(cfg, path, payload=None, timeout=60):
-    url = cfg["comfy_url"].rstrip("/") + path
+def raw_comfy(base, path, payload=None, timeout=10):
+    url = base.rstrip("/") + path
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
 
-def queue_prompt(cfg, wf):
+def comfy(cfg, path, payload=None, timeout=60):
+    if POOL is not None and path == "/queue" and payload is None:
+        return POOL.queue()
+    if POOL is not None and path == "/free":
+        return {}  # pool handles unloading after an exclusive rewrite
+    return raw_comfy(cfg["comfy_url"], path, payload, timeout)
+
+
+def queue_prompt(cfg, wf, profile=None, free_after=False):
+    if POOL is not None:
+        return POOL.submit(wf, profile, free_after)
     try:
         return comfy(cfg, "/prompt", {"prompt": wf, "client_id": MONITOR.client_id})["prompt_id"]
     except urllib.error.HTTPError as e:
@@ -270,6 +282,10 @@ def queue_prompt(cfg, wf):
 
 
 def history_entry(cfg, prompt_id):
+    if POOL is not None:
+        if POOL.known(prompt_id):
+            return POOL.history(prompt_id)
+        return None
     return comfy(cfg, f"/history/{prompt_id}").get(prompt_id)
 
 
@@ -307,9 +323,10 @@ class Monitor(threading.Thread):
     Prompts are queued with this client id, so ComfyUI sends their progress events here.
     """
 
-    def __init__(self):
+    def __init__(self, url=None, client_id=None):
         super().__init__(daemon=True)
-        self.client_id = "h3toybox-" + uuid.uuid4().hex[:8]
+        self.url = url
+        self.client_id = client_id or "h3toybox-" + uuid.uuid4().hex[:8]
         self.state = {}          # prompt_id -> live state
         self.connected = False
         self.mutex = threading.Lock()
@@ -317,7 +334,7 @@ class Monitor(threading.Thread):
     def run(self):
         while True:
             try:
-                self.listen(load_config()["comfy_url"])
+                self.listen(self.url or load_config()["comfy_url"])
             except Exception:
                 pass
             self.connected = False
@@ -412,6 +429,23 @@ class Monitor(threading.Thread):
 
 
 MONITOR = Monitor()
+SECONDARY_MONITORS = {}
+
+
+def monitor_worker(url):
+    if url not in SECONDARY_MONITORS:
+        mon = Monitor(url, MONITOR.client_id)
+        SECONDARY_MONITORS[url] = mon
+        mon.start()
+
+
+def job_snapshot(pid):
+    actual = POOL.actual_id(pid) if POOL is not None else pid
+    for mon in [MONITOR, *SECONDARY_MONITORS.values()]:
+        st = mon.snapshot(actual)
+        if st:
+            return st
+    return None
 
 # Defaults measured on an RTX 5090 at 1664x928, 124 frames, 6 low + 6 high SelfLift steps.
 REF_WORK = 1664 * 928 * 124
@@ -966,7 +1000,7 @@ def rewrite_local(cfg, system, parts, job_id):
     wf["2"] = {"class_type": "TextGenerate", "inputs": gen}
     wf["3"] = {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}}
     try:
-        entry = wait_prompt(cfg, queue_prompt(cfg, wf))
+        entry = wait_prompt(cfg, queue_prompt(cfg, wf, free_after=cfg.get("free_after_rewrite", False)))
     finally:
         for name in names:
             (inp / name).unlink(missing_ok=True)
@@ -1272,7 +1306,12 @@ def generate(cfg, req):
                 tail=cfg["extend"]["tail_seconds"])
         src_job = {"tail_name": tail}
     wf, seed = build_generate(cfg, final_text, chosen, task, req, size, src_job)
-    prompt_id = queue_prompt(cfg, wf)
+    # Only plain text / keyframe video jobs without reference media or extension
+    # are eligible for measured overlap. Unknown workloads remain exclusive.
+    profile = None
+    if task == "T2VA" and not src and not any(chosen.values()):
+        profile = json.dumps([task, size, duration, req.get("fast", True), req.get("intensity", "off")])
+    prompt_id = queue_prompt(cfg, wf, profile=profile)
     job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
            "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
            "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
@@ -1544,9 +1583,12 @@ def _refresh_jobs(cfg):
         for job in pending:
             if job["status"] == "joining":
                 continue
+            if POOL is not None and not POOL.known(job["id"]):
+                job.update(status="error", error="Runtime restarted; reload settings to retry.")
+                continue
             entry = history_entry(cfg, job["id"])
             if entry and job.get("mode") == "image":
-                learn_image(MONITOR.snapshot(job["id"]))
+                learn_image(job_snapshot(job["id"]))
                 if entry["status"].get("status_str") == "error":
                     job.update(status="error", error=execution_error(entry))
                     continue
@@ -1556,7 +1598,7 @@ def _refresh_jobs(cfg):
                     job.update(status="error", error=miswired)
                 continue
             if entry:
-                st = MONITOR.snapshot(job["id"])
+                st = job_snapshot(job["id"])
                 if st:
                     learn(job, st)
                 if entry["status"].get("status_str") == "error":
@@ -1570,16 +1612,18 @@ def _refresh_jobs(cfg):
                     job["status"] = "done"
             elif job["id"] in running:
                 job["status"] = "running"
+            elif POOL is not None:
+                job["status"] = "queued"
         with lock:
             stored = {j["id"]: j for j in load_json(JOBS_PATH, [])}
-            stored.update({j["id"]: j for j in pending})
+            stored.update({j["id"]: j for j in pending if j["id"] in stored})
             jobs = sorted(stored.values(), key=lambda j: -j["created"])
             save_json(JOBS_PATH, jobs)
     stats = load_json(STATS_PATH, DEFAULT_STATS)
     for job in jobs:
         if job["status"] in ("queued", "running"):
             est = image_estimate if job.get("mode") == "image" else estimate
-            stage, percent, eta = est(job, MONITOR.snapshot(job["id"]), stats)
+            stage, percent, eta = est(job, job_snapshot(job["id"]), stats)
             job["progress"] = {"stage": stage, "percent": percent, "eta": round(eta) if eta is not None else None,
                                "live": MONITOR.connected}
         elif job["status"] == "joining":
@@ -1948,6 +1992,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(library_index())
             if url.path == "/api/jobs":
                 return self.send_json(refresh_jobs(cfg))
+            if url.path == "/api/scheduler":
+                return self.send_json(POOL.status() if POOL else {"enabled": False})
             if url.path == "/api/agent/runs":
                 return self.send_json(agent_runs())
             if url.path == "/api/config":
@@ -2017,6 +2063,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True})
             if url.path == "/api/jobs/delete":
                 job_id = self.body_json()["id"]
+                if POOL is not None and not POOL.cancel_pending(job_id):
+                    raise ValueError("生成中的任務不能移除，請等完成")
                 with lock:
                     save_json(JOBS_PATH, [j for j in load_json(JOBS_PATH, []) if j["id"] != job_id])
                 return self.send_json({"ok": True})
@@ -2051,5 +2099,16 @@ if __name__ == "__main__":
     ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
     httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     MONITOR.start()
+    if os.environ.get("H3TOYBOX_ADAPTIVE") == "1":
+        from adaptive_pool import AdaptivePool
+        import signal
+        cfg = load_config()
+        POOL = AdaptivePool(raw_comfy, cfg["comfy_url"], MONITOR.client_id,
+                            os.environ["H3TOYBOX_COMFY_DIR"], cfg["comfy_input_dir"],
+                            os.environ["H3TOYBOX_OUTPUT_DIR"], monitor_worker)
+        POOL.start()
+        def stop_pool(signum, frame):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, stop_pool)
     print(f"H3 Toybox running at http://127.0.0.1:{PORT}  (data: {DATA})")
     httpd.serve_forever()
