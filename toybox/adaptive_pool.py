@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+import urllib.error
 from collections import deque
 from pathlib import Path
 
@@ -99,6 +100,8 @@ class AdaptivePool:
         wf = copy.deepcopy(workflow)
         if "sv" in wf:
             wf["sv"]["inputs"]["filename_prefix"] = "H3Toybox/h3t_" + jid
+        if "isave" in wf:
+            wf["isave"]["inputs"]["filename_prefix"] = "H3Toybox/img_" + jid
         with self.lock:
             self.jobs[jid] = {"id": jid, "wf": wf, "profile": profile, "state": "queued",
                               "free_after": free_after, "attempt": 0, "actual": None}
@@ -137,12 +140,14 @@ class AdaptivePool:
                 return False
             if job["state"] == "queued":
                 self.pending.remove(jid)
-                self.terminal(job, failed("Task cancelled"))
+                self.terminal(job, failed("任务已取消"))
             return True
 
     def terminal(self, job, entry):
         # No large workflow retention after completion. Keep outputs for browser/agent.
-        job["result"] = {"outputs": entry.get("outputs", {}), "status": entry.get("status", {})}
+        # Image-edit verification needs the executed graph (ComfyUI history prompt).
+        job["result"] = {"outputs": entry.get("outputs", {}), "status": entry.get("status", {}),
+                         "prompt": entry.get("prompt")}
         job["state"] = "done"
         job.pop("wf", None)
 
@@ -208,6 +213,12 @@ class AdaptivePool:
             response = self.call(worker, "/prompt", {"prompt": job["wf"], "client_id": self.client_id,
                                                     "prompt_id": actual})
             job["actual"] = response["prompt_id"]
+        except urllib.error.HTTPError as exc:
+            if 400 <= exc.code < 500:
+                self.active.pop(worker, None)
+                self.terminal(job, failed("工作流校验失败：" + exc.read().decode("utf-8", "replace")[:2000]))
+                return
+            job["submit_error"] = str(exc)
         except Exception as exc:
             # A timeout is ambiguous: only reconcile the known ID, never blindly resubmit.
             job["submit_error"] = str(exc)
@@ -227,15 +238,15 @@ class AdaptivePool:
                                 for item in queue.get(k, []))
                     job["misses"] = 0 if found else job["misses"] + 1
                     if job["misses"] >= 4:
-                        entry = failed(job.get("submit_error", "ComfyUI task disappeared; not automatically resubmitted"))
+                        entry = failed(job.get("submit_error", "推理任务已丢失，未自动重复提交"))
                     else:
                         continue
             except Exception as exc:
                 job["misses"] += 1
                 if worker == 1 and (self.proc is None or self.proc.poll() is not None):
-                    entry = failed("Secondary worker exited; result unknown. Reload settings to retry.")
+                    entry = failed("额外推理进程已退出，无法确认任务结果，请载入原设置重试。")
                 elif job["misses"] >= 20:
-                    entry = failed("ComfyUI unavailable; result unknown: " + str(exc))
+                    entry = failed("推理引擎不可用，任务结果未知：" + str(exc))
                 else:
                     continue
             del self.active[worker]
@@ -289,6 +300,14 @@ class AdaptivePool:
             if not self.active:
                 # Use the warm primary for all unknown/exclusive workloads.
                 self.retire_secondary()
+                try:
+                    remote = self.call(0, "/queue")
+                    if remote.get("queue_running") or remote.get("queue_pending"):
+                        self.reason = "waiting_engine"
+                        return
+                except Exception:
+                    self.reason = "waiting_engine"
+                    return
                 self.utilization.clear()
                 self.dispatch(0, self.pending.popleft(), now)
                 self.reason = "serial"
@@ -306,7 +325,7 @@ class AdaptivePool:
                 return
             if not self.ready:
                 # Do not pay the startup cost repeatedly for short jobs.
-                if profile["seconds"] >= 60 and now - running["started"] < profile["seconds"] * .45:
+                if profile["seconds"] >= 25 and now - running["started"] < profile["seconds"] * .5:
                     self.launch_secondary()
                 return
             # Recheck fresh measurements after process startup, before allocating model weights.
@@ -314,6 +333,9 @@ class AdaptivePool:
                 return
             second = self.pending.popleft()
             self.dispatch(1, second, now)
+            if 1 not in self.active:
+                self.blocked.add(key)
+                return
             running["parallel"] = self.jobs[second]["parallel"] = True
             self.wave = {"ids": (running["id"], second), "key": key, "ok": True,
                          "baseline": 2 * profile["seconds"], "started": running["started"]}
