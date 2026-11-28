@@ -13,6 +13,22 @@ OFFICIAL_REPO = "Comfy-Org/MiniMax-H3"
 PRODUCTION_MODES = ("quality", "balanced", "speed")
 
 
+def supported_modes(vram_gib, ram_gib):
+    """Conservative download eligibility, not a guarantee of successful inference.
+
+    Keep the upstream L4 workflow on small GPUs instead of spending disk on
+    unvalidated full-resolution production models. Hardware can change on every
+    Colab restart; this policy is evaluated again in cell 2.
+    """
+    if vram_gib < 32 or ram_gib < 40:
+        return ("classic",)
+    if vram_gib >= 75 and ram_gib >= 48:
+        return PRODUCTION_MODES
+    if vram_gib >= 40 and ram_gib >= 48:
+        return ("balanced", "speed")
+    return ("balanced",)
+
+
 def production_spec(mode, blackwell=True):
     if mode not in PRODUCTION_MODES:
         raise ValueError("未知的生产模式")
@@ -29,9 +45,9 @@ def production_spec(mode, blackwell=True):
             "steps": QUALITY_STEPS, "crf": crf}
 
 
-def production_files(blackwell=True):
+def production_files(blackwell=True, modes=None):
     files = [(OFFICIAL_REPO, "vae/minimax_h3_audio_vae_fp32.safetensors", "vae")]
-    for mode in PRODUCTION_MODES:
+    for mode in (PRODUCTION_MODES if modes is None else modes):
         spec = production_spec(mode, blackwell)
         files += [(spec["repo"], spec["model"], "diffusion_models"),
                   (OFFICIAL_REPO, "text_encoders/" + spec["clip"], "text_encoders"),
