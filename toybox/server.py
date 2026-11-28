@@ -296,9 +296,9 @@ def comfy(cfg, path, payload=None, timeout=60):
     return raw_comfy(cfg["comfy_url"], path, payload, timeout)
 
 
-def queue_prompt(cfg, wf, profile=None, free_after=False):
+def queue_prompt(cfg, wf, profile=None, free_after=False, priority=False):
     if POOL is not None:
-        return POOL.submit(wf, profile, free_after)
+        return POOL.submit(wf, profile, free_after, priority=priority)
     try:
         return comfy(cfg, "/prompt", {"prompt": wf, "client_id": MONITOR.client_id})["prompt_id"]
     except urllib.error.HTTPError as e:
@@ -354,15 +354,28 @@ class Monitor(threading.Thread):
         self.state = {}          # prompt_id -> live state
         self.connected = False
         self.mutex = threading.Lock()
+        self.stop_event = threading.Event()
+        self._sock = None
+
+    def stop(self):
+        self.stop_event.set()
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def run(self):
-        while True:
+        while not self.stop_event.is_set():
             try:
                 self.listen(self.url or load_config()["comfy_url"])
             except Exception:
                 pass
             self.connected = False
-            time.sleep(3)
+            self._sock = None
+            if self.stop_event.wait(3):
+                break
 
     def listen(self, comfy_url):
         u = urllib.parse.urlparse(comfy_url)
@@ -371,6 +384,7 @@ class Monitor(threading.Thread):
         if u.scheme == "https":
             import ssl
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        self._sock = sock
         key = base64.b64encode(os.urandom(16)).decode()
         sock.sendall((f"GET {u.path.rstrip('/')}/ws?clientId={self.client_id} HTTP/1.1\r\nHost: {host}:{port}\r\n"
                       f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
@@ -457,19 +471,38 @@ SECONDARY_MONITORS = {}
 
 
 def monitor_worker(url):
-    if url not in SECONDARY_MONITORS:
+    mon = SECONDARY_MONITORS.get(url)
+    if mon is None or mon.stop_event.is_set():
         mon = Monitor(url, MONITOR.client_id)
         SECONDARY_MONITORS[url] = mon
         mon.start()
+    deadline = time.monotonic() + 3.0
+    while not mon.connected and not mon.stop_event.is_set() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def stop_monitor_worker(url):
+    mon = SECONDARY_MONITORS.pop(url, None)
+    if mon is not None:
+        mon.stop()
 
 
 def job_snapshot(pid):
     actual = POOL.actual_id(pid) if POOL is not None else pid
-    for mon in [MONITOR, *SECONDARY_MONITORS.values()]:
+    for mon in [MONITOR, *list(SECONDARY_MONITORS.values())]:
         st = mon.snapshot(actual)
         if st:
             return st
     return None
+
+
+def job_live(pid):
+    if POOL is not None:
+        wurl = POOL.worker_url(pid)
+        mon = SECONDARY_MONITORS.get(wurl)
+        if mon is not None:
+            return mon.connected
+    return MONITOR.connected
 
 # Defaults measured on an RTX 5090 at 1664x928, 124 frames, 6 low + 6 high SelfLift steps.
 REF_WORK = 1664 * 928 * 124
@@ -1025,17 +1058,65 @@ def rewrite_local(cfg, system, parts, job_id):
         gen["image"] = batch
     wf["2"] = {"class_type": "TextGenerate", "inputs": gen}
     wf["3"] = {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}}
+    pid = None
+    entry = None
     try:
-        entry = wait_prompt(cfg, queue_prompt(cfg, wf, free_after=cfg.get("free_after_rewrite", False)))
+        pid = queue_prompt(cfg, wf, free_after=cfg.get("free_after_rewrite", False), priority=True)
+        entry = wait_prompt(cfg, pid)
     finally:
-        for name in names:
-            (inp / name).unlink(missing_ok=True)
+        safe_to_clean = entry is not None or POOL is None or pid is None or POOL.cancel_pending(pid)
+        if safe_to_clean:
+            for name in names:
+                (inp / name).unlink(missing_ok=True)
     if cfg.get("free_after_rewrite"):
         try:
             comfy(cfg, "/free", {"unload_models": True, "free_memory": True})
         except Exception:
             pass
     return "".join(entry["outputs"].get("3", {}).get("text", [])).strip()
+
+
+REWRITE_JOBS = {}
+REWRITE_LOCK = threading.Lock()
+
+
+def run_rewrite_request(cfg, b):
+    if b.get("mode") == "image":
+        t0 = time.time()
+        tagged, refs = image_refs(b, b.get("prompt", ""))
+        return {"prompt": rewrite_image_prompt(cfg, tagged, refs), "task": "Edit" if refs else "T2I",
+                "seconds_used": round(time.time() - t0, 1)}
+    return rewrite(cfg, b)
+
+
+def start_rewrite_job(cfg, b):
+    rid = uuid.uuid4().hex[:12]
+    job = {"id": rid, "status": "running", "created": time.time()}
+    with REWRITE_LOCK:
+        REWRITE_JOBS[rid] = job
+        if len(REWRITE_JOBS) > 64:
+            for old_id in sorted(REWRITE_JOBS, key=lambda k: REWRITE_JOBS[k]["created"])[:-32]:
+                REWRITE_JOBS.pop(old_id, None)
+
+    def worker():
+        try:
+            res = run_rewrite_request(cfg, b)
+            with REWRITE_LOCK:
+                if rid in REWRITE_JOBS:
+                    REWRITE_JOBS[rid].update(status="done", **res)
+        except Exception as exc:
+            with REWRITE_LOCK:
+                if rid in REWRITE_JOBS:
+                    REWRITE_JOBS[rid].update(status="error", error=str(exc))
+
+    threading.Thread(target=worker, daemon=True, name=f"rewrite-{rid}").start()
+    return {"id": rid, "status": "running"}
+
+
+def get_rewrite_job(rid):
+    with REWRITE_LOCK:
+        job = REWRITE_JOBS.get(rid)
+        return dict(job) if job else None
 
 
 def http_json(url, payload=None, headers=None, timeout=600, retries=2):
@@ -1338,16 +1419,15 @@ def generate(cfg, req):
     wf, seed = build_generate(cfg, final_text, chosen, task, req, size, src_job)
     # All three production profiles are eligible, including BF16, subject to
     # measured peak RAM/VRAM and throughput. Never downgrade the requested model.
-    # Exact reference assets are part of the budget key. Dependent extensions are exclusive.
+    # Bucket references by per-modality count so learned profiles generalize across shots.
     profile = None
     production = cfg["video_profile"] in ("quality", "balanced", "speed")
     if not src:
-        refs = [[kind, [item.get("comfy_name", "") for item in chosen.get(kind, [])]]
-                for kind in ("image", "video", "audio")]
+        ref_counts = [len(chosen.get(kind, [])) for kind in ("image", "video", "audio")]
         profile = json.dumps([cfg["video_profile"], wf["192"]["inputs"]["unet_name"],
                               wf["38"]["inputs"]["clip_name"], wf["36"]["inputs"]["vae_name"],
                               task, size, duration, wf[N_SCHED]["inputs"]["steps"],
-                              refs, None if production else req.get("intensity", "off")])
+                              ref_counts, None if production else req.get("intensity", "off")])
     prompt_id = queue_prompt(cfg, wf, profile=profile)
     job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
            "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
@@ -1515,9 +1595,9 @@ def generate_image(cfg, req):
     seed = req.get("seed")
     seed = int(seed) if seed not in (None, "", -1) else random.randint(0, 2**48)
     graph = image_graph(cfg, final_text, w, h, refs, seed)
-    # Image editing may use substantial extra reference memory; keep exact inputs in profile.
+    # Image editing may use extra reference memory; bucket by reference count.
     image_profile = json.dumps(["image", cfg["image"].get("engine", "qwen"), w, h,
-                                [r["comfy_name"] for r in refs], cfg["image"]], sort_keys=True)
+                                len(refs), cfg["image"]], sort_keys=True)
     prompt_id = queue_prompt(cfg, graph, profile=image_profile)
     job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": "image",
            "task": "Edit" if refs else "T2I", "prompt": req["prompt"], "final_prompt": final_text, "seed": seed,
@@ -1671,7 +1751,7 @@ def _refresh_jobs(cfg):
             stats = load_json(STATS_PATH if job.get("mode") == "image" else video_stats_path(job), DEFAULT_STATS)
             stage, percent, eta = est(job, job_snapshot(job["id"]), stats)
             job["progress"] = {"stage": stage, "percent": percent, "eta": round(eta) if eta is not None else None,
-                               "live": MONITOR.connected}
+                               "live": job_live(job["id"])}
         elif job["status"] == "joining":
             job["progress"] = {"stage": "join", "percent": 99, "eta": 5, "live": True}
     return jobs
@@ -2086,6 +2166,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(refresh_jobs(cfg))
             if url.path == "/api/scheduler":
                 return self.send_json(POOL.status() if POOL else {"enabled": False})
+            if url.path == "/api/rewrite/status":
+                rid = dict(urllib.parse.parse_qsl(url.query)).get("id", "")
+                job = get_rewrite_job(rid)
+                if job is None:
+                    return self.send_json({"error": "改写任务不存在或已过期"}, 404)
+                return self.send_json(job)
             if url.path == "/api/agent/runs":
                 return self.send_json(agent_runs())
             if url.path == "/api/config":
@@ -2126,13 +2212,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/rewriter/test":
                 return self.send_json(test_rewriter(cfg, self.body_json()))
             if url.path == "/api/rewrite":
-                b = self.body_json()
-                if b.get("mode") == "image":
-                    t0 = time.time()
-                    tagged, refs = image_refs(b, b.get("prompt", ""))
-                    return self.send_json({"prompt": rewrite_image_prompt(cfg, tagged, refs), "task": "Edit" if refs else "T2I",
-                                           "seconds_used": round(time.time() - t0, 1)})
-                return self.send_json(rewrite(cfg, b))
+                return self.send_json(run_rewrite_request(cfg, self.body_json()))
+            if url.path == "/api/rewrite/start":
+                return self.send_json(start_rewrite_job(cfg, self.body_json()))
             if url.path == "/api/generate":
                 b = self.body_json()
                 return self.send_json(generate_image(cfg, b) if b.get("mode") == "image" else generate(cfg, b))
@@ -2195,7 +2277,7 @@ if __name__ == "__main__":
         POOL = AdaptivePool(raw_comfy, cfg["comfy_url"], MONITOR.client_id,
                             os.environ["H3TOYBOX_COMFY_DIR"], cfg["comfy_input_dir"],
                             os.environ["H3TOYBOX_OUTPUT_DIR"], monitor_worker,
-                            model_cache=model_cache)
+                            model_cache=model_cache, unmonitor_worker=stop_monitor_worker)
         POOL.start()
         def stop_pool(signum, frame):
             raise SystemExit(0)

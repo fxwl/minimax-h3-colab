@@ -152,6 +152,23 @@ class DiskCacheTests(unittest.TestCase):
         self.assertEqual(manager.status()["used"], 0)
         self.assertEqual(self.target("a.safetensors").resolve(), self.sources[0])
 
+    def test_before_evict_called_and_can_reclaim_mmap_space(self):
+        events = []
+        def free_mmaps():
+            events.append("free")
+            # Releasing resident mmap recovers external space so eviction is skipped.
+            self.external = 0
+        manager = RuntimeModelCache(self.comfy, self.drive, enabled=True, disk_usage=self.disk,
+                                    min_reserve=200, reserve_ratio=.15, cache_ratio=.60,
+                                    before_evict=free_mmaps)
+        manager.configure(self.specs, self.sources, self.manifest)
+        manager.prepare(graph("a.safetensors"))
+        self.external = 450
+        manager.prepare(graph("shared.safetensors"))
+        self.assertEqual(events, ["free"])
+        self.assertEqual(manager.status()["evicted"], 0)
+        self.assertEqual(manager.status()["used"], 500)
+
 
 class CacheSchedulerTests(unittest.TestCase):
     def test_cache_prepare_runs_outside_scheduler_lock_and_waits_before_dispatch(self):
@@ -226,6 +243,77 @@ class CacheSchedulerTests(unittest.TestCase):
                 pool.tick()
                 self.assertIsNone(pool.preparation)
                 self.assertEqual(pool.status()["reason"], "waiting_engine")
+            finally:
+                pool.close()
+
+    def test_priority_and_cold_wave_and_unmonitor_and_job_cancel(self):
+        unmonitored = []
+        cancel_seen = threading.Event()
+        release_copy = threading.Event()
+        calls = []
+
+        class CancelableCache:
+            supports_job_cancel = True
+            before_evict = None
+            def prepare(self, wf, cancel_event=None):
+                calls.append(wf)
+                if len(calls) == 1:
+                    if cancel_event.wait(2):
+                        cancel_seen.set()
+                        from runtime_model_cache import PreparationCancelled
+                        raise PreparationCancelled("cancelled")
+                    release_copy.wait(2)
+            def status(self):
+                return {"phase": "idle"}
+            def cancel(self):
+                release_copy.set()
+            def required(self, wf):
+                return set()
+
+        def request(url, path, payload):
+            if path == "/queue":
+                return {"queue_running": [], "queue_pending": []}
+            if path == "/prompt":
+                return {"prompt_id": payload["prompt_id"]}
+            if path == "/free":
+                return {}
+            if path.startswith("/history/"):
+                return {}
+            raise AssertionError(path)
+
+        with tempfile.TemporaryDirectory() as temp:
+            pool = AdaptivePool(request, "http://localhost:8188", "test",
+                                temp, temp, temp, lambda _: None,
+                                telemetry=lambda: None, model_cache=CancelableCache(),
+                                unmonitor_worker=unmonitored.append, idle_retire_seconds=60)
+            try:
+                self.assertEqual(pool.model_cache.before_evict, pool.free_primary)
+                first = pool.submit(graph("a.safetensors"), profile="p1")
+                pool.tick()
+                self.assertTrue(pool.cancel_pending(first))
+                self.assertTrue(cancel_seen.wait(2))
+                for _ in range(50):
+                    pool.tick()
+                    if pool.preparation is None:
+                        break
+                    time.sleep(.01)
+                self.assertIsNone(pool.preparation)
+                # Priority job jumps ahead of queued normal job
+                normal = pool.submit(graph("b.safetensors"), profile="p1")
+                urgent = pool.submit(graph("c.safetensors"), profile=None, priority=True)
+                self.assertEqual(pool.pending[0], urgent)
+                self.assertEqual(pool.pending[1], normal)
+                # Cold wave completes cleanly -> marks warm instead of blacklisting
+                pool.wave = {"ids": ("x", "y"), "key": "p1", "ok": True, "cold": True,
+                             "baseline": 10.0, "started": time.monotonic() - 100.0}
+                pool.pending.clear()
+                pool.tick()
+                self.assertNotIn("p1", pool.blocked)
+                self.assertIn("p1", pool.secondary_warm_profiles)
+                # Retiring secondary invokes unmonitor_worker
+                pool.ready = True
+                pool.retire_secondary()
+                self.assertEqual(unmonitored, ["http://127.0.0.1:8189"])
             finally:
                 pool.close()
 

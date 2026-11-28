@@ -24,6 +24,14 @@ IMAGE_FILES = [
     ("PrunaAI/P-H3-Image-Comfy", "vae/p-h3-image_vae_int8_convrot.safetensors", "vae"),
 ]
 REWRITER = (ASSETS, "text_encoders/minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors", "text_encoders")
+PROMPT_GUIDES = (
+    ("MiniMaxAI/MiniMax-H3", "docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md",
+     "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md",
+     "https://raw.githubusercontent.com/MiniMax-AI/MiniMax-H3/d21241f0a4b3acbb34c97dae47fa417b7065e438/.claude/skills/h3-prompt-writing/references/ref-en.txt"),
+    ("MiniMaxAI/MiniMax-H3", "docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md",
+     "VIDEO_PROMPT_WRITING_GUIDE_base_en.md",
+     "https://raw.githubusercontent.com/MiniMax-AI/MiniMax-H3/d21241f0a4b3acbb34c97dae47fa417b7065e438/.claude/skills/h3-prompt-writing/references/base-en.txt"),
+)
 
 # Same low-VRAM PRISM + SelfLift workflow as upstream Toybox.
 CLASSIC_FILES = [IMAGE_FILES[0],
@@ -312,7 +320,10 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
             checksums[basename] = sha256_etag(old.get("sha256"))
             plan.append((repo, name, folder, cached, old["size"], old.get("revision")))
             continue
-        if not download_missing:
+        candidates = list(model_candidates(cache, local_cache_stage, local_models, legacy_local,
+                                           repo, name, folder))
+        has_cloud_copy = cached.exists() or any(kind.startswith("drive_") for _, _, kind in candidates)
+        if not download_missing and not has_cloud_copy:
             raise RuntimeError(f"云盘缺少已验证模型 {basename}，请先运行模型预下载。")
         print(f"检查模型：{basename}", flush=True)
         try:
@@ -325,8 +336,6 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         checksums[basename] = expected
         if cached.exists() and not valid(cached, meta.size):
             raise RuntimeError(f"云盘已有同名文件但大小不符，已保留原文件：{cached}")
-        candidates = model_candidates(cache, local_cache_stage, local_models, legacy_local,
-                                      repo, name, folder)
         if not valid(cached, meta.size):
             if promote_cloud_copy(cached, meta.size, expected, candidates):
                 recovered += 1
@@ -336,6 +345,8 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
             print(f"恢复旧归档记录，校验：{basename}", flush=True)
             if sha256_file(cached) != expected:
                 raise RuntimeError(f"云盘同名模型 SHA-256 不符，未删除任何副本：{cached}")
+        if not download_missing and not valid(cached, meta.size):
+            raise RuntimeError(f"云盘缺少已验证模型 {basename}，请先运行模型预下载。")
         plan.append((repo, name, folder, cached, meta.size, meta.commit_hash))
 
     # Reconcile the manifest before displaying initial progress or downloading.
@@ -634,9 +645,62 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     return [p[3] for p in plan]
 
 
+def ensure_prompt_guides(guides_dir, cache_dir=None):
+    """Ensure the official MiniMax H3 prompt-writing guides exist for video prompt rewriting."""
+    import urllib.request
+
+    guides_path = Path(guides_dir)
+    guides_path.mkdir(parents=True, exist_ok=True)
+    drive_guides = Path(cache_dir) / "guides" if cache_dir else None
+    token = os.environ.get("HF_TOKEN") or None
+    ready = []
+    for repo, hf_name, filename, fallback_url in PROMPT_GUIDES:
+        target = guides_path / filename
+        if target.is_file() and target.stat().st_size > 0:
+            ready.append(target)
+            continue
+        cached = drive_guides / filename if drive_guides else None
+        if cached is not None and cached.is_file() and cached.stat().st_size > 0:
+            atomic_copy(cached, target)
+            ready.append(target)
+            continue
+        downloaded = None
+        try:
+            from huggingface_hub import hf_hub_download
+            with tempfile.TemporaryDirectory(prefix="h3_guide_") as tmp:
+                got = Path(hf_hub_download(repo_id=repo, filename=hf_name, local_dir=tmp, token=token))
+                if got.is_file() and got.stat().st_size > 0:
+                    downloaded = got.read_bytes()
+        except Exception:
+            downloaded = None
+        if not downloaded:
+            try:
+                with urllib.request.urlopen(fallback_url, timeout=30) as resp:
+                    downloaded = resp.read()
+            except Exception as exc:
+                raise RuntimeError(f"无法下载官方提示词指南：{filename}；{type(exc).__name__}") from exc
+        if not downloaded:
+            raise RuntimeError(f"官方提示词指南内容为空：{filename}")
+        partial = target.with_name(target.name + ".partial")
+        try:
+            partial.write_bytes(downloaded)
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
+        if cached is not None:
+            try:
+                atomic_copy(target, cached)
+            except OSError:
+                pass
+        print(f"已准备官方提示词指南：{filename}", flush=True)
+        ready.append(target)
+    return ready
+
+
 def prepare_runtime_models(comfy_dir, cache_dir, blackwell, modes,
                            include_image=True, include_rewriter=True,
-                           prefer_local=False, download_missing=True):
+                           prefer_local=False, download_missing=True,
+                           guides_dir=None):
     """Attach weights without pre-copying a complete production profile.
 
     Smart local acceleration is now task-driven: initialize only the model
@@ -654,6 +718,8 @@ def prepare_runtime_models(comfy_dir, cache_dir, blackwell, modes,
                            download_missing=download_missing)
     manager = RuntimeModelCache(comfy_dir, cache, enabled=prefer_local)
     manager.configure(files, cached, _manifest(cache))
+    if guides_dir:
+        ensure_prompt_guides(guides_dir, cache_dir=cache)
     status = manager.status()
     print(f"模型已挂载：{len(files)} 个；本地缓存 {status['used']/GIB:.1f}/"
           f"{status['budget']/GIB:.1f} GiB，磁盘保留 {status['reserve']/GIB:.1f} GiB。", flush=True)

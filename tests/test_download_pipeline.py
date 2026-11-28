@@ -229,6 +229,49 @@ class DownloadPipelineTests(unittest.TestCase):
             self.assertEqual((root / "stage" / "test--repo" / "a.safetensors").read_bytes(), b"x"*4096)
             self.assertEqual((root / "drive" / "a.safetensors").read_bytes(), b"x"*4096)
 
+    def test_download_missing_false_recovers_existing_unmanifested_drive_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "drive"
+            cache.mkdir()
+            (cache / "a.safetensors").write_bytes(b"x" * 4096)
+            def no_download(**kwargs):
+                raise AssertionError("must not download when download_missing=False")
+            paths, _ = self.prefetch(root, ["a.safetensors"], 12.7, 10,
+                                     no_download, download_missing=False)
+            self.assertEqual(paths[0].read_bytes(), b"x" * 4096)
+            manifest = json.loads((cache / ".toybox-model-manifest.json").read_text())
+            self.assertIn("a.safetensors", manifest)
+            with self.assertRaisesRegex(RuntimeError, "云盘缺少已验证模型"):
+                self.prefetch(root, ["missing.safetensors"], 12.7, 10,
+                              no_download, download_missing=False)
+
+    def test_ensure_prompt_guides_caches_and_reuses_from_drive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            guides_dir = root / "guides"
+            drive_dir = root / "drive"
+            hf = types.ModuleType("huggingface_hub")
+            calls = []
+            def fake_dl(repo_id, filename, local_dir, token=None):
+                calls.append(filename)
+                out = Path(local_dir) / filename
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text("# guide " + filename, encoding="utf-8")
+                return str(out)
+            hf.hf_hub_download = fake_dl
+            with patch.dict(sys.modules, {"huggingface_hub": hf}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                got = models.ensure_prompt_guides(guides_dir, cache_dir=drive_dir)
+                self.assertEqual(len(got), 2)
+                self.assertEqual(len(calls), 2)
+                # Second install into fresh guides_dir reuses cached copies from drive_dir
+                fresh = root / "guides2"
+                got2 = models.ensure_prompt_guides(fresh, cache_dir=drive_dir)
+                self.assertEqual(len(got2), 2)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all(p.read_text(encoding="utf-8").startswith("# guide") for p in got2))
+
 
 if __name__ == "__main__":
     unittest.main()

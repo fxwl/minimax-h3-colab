@@ -159,6 +159,7 @@ class QualityGraphTest(unittest.TestCase):
         self.assertIn("安装提示词改写模型 = True", setup)
         self.assertIn("补充缺失模型 = False", setup)
         self.assertIn("prepare_runtime_models", setup)
+        self.assertIn("guides_dir", setup)
         prefetch = json.loads((ROOT / "H3_Model_Download.ipynb").read_text(encoding="utf-8"))
         self.assertNotIn("accelerator", prefetch["metadata"])
         prefetch_code = "".join(prefetch["cells"][1]["source"])
@@ -174,6 +175,7 @@ class QualityGraphTest(unittest.TestCase):
         self.assertIn('id="productionMode"', html)
         self.assertIn('id="batchCount"', html)
         self.assertIn('api("api/scheduler")', js)
+        self.assertIn('api("api/rewrite/start"', js)
         self.assertIn("video_profile: state.videoProfile", js)
 
 

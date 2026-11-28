@@ -435,7 +435,14 @@ async function doRewrite() {
   $("#btnRewrite").textContent = "改写中…";
   rewriteTimer(true);
   try {
-    const r = await api("api/rewrite", body);
+    let r = await api("api/rewrite/start", body);
+    if (r.id && r.status === "running") {
+      while (r.status === "running") {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        r = await api("api/rewrite/status?id=" + encodeURIComponent(r.id));
+      }
+      if (r.status === "error") throw new Error(r.error || "提示词改写失败");
+    }
     $("#rewriteText").value = r.prompt;
     $("#rewriteMeta").textContent = `· ${TASK_NAME[r.task] || r.task} · ${r.seconds_used} 秒`;
     $("#rewriteBox").hidden = false;

@@ -38,7 +38,7 @@ def resources():
         return None
 
 
-def can_overlap(profile, sample, utilization):
+def can_overlap(profile, sample, utilization, max_util=85):
     """Both full serial budgets plus headroom must fit. Unknown means no."""
     if not profile or not sample or len(utilization) < 3:
         return False
@@ -49,7 +49,7 @@ def can_overlap(profile, sample, utilization):
     ram_reserve = max(4096, sample["ram_total"] * .10)
     return (max(2 * gpu_budget, sample["used"] + gpu_budget) + gpu_reserve <= sample["total"]
             and max(2 * ram_budget, sample["ram_used"] + ram_budget) + ram_reserve <= sample["ram_total"]
-            and sum(utilization) / len(utilization) < 85)
+            and sum(utilization) / len(utilization) < max_util)
 
 
 def failed(message):
@@ -66,15 +66,21 @@ def is_oom(entry):
 
 class AdaptivePool:
     def __init__(self, request, primary, client_id, comfy_dir, input_dir, output_dir,
-                 monitor_worker, telemetry=resources, interval=1.5, model_cache=None):
+                 monitor_worker, telemetry=resources, interval=1.5, model_cache=None,
+                 unmonitor_worker=None, idle_retire_seconds=180, max_util=None):
         self.request = request
         self.urls = [primary, "http://127.0.0.1:8189"]
         self.client_id = client_id
         self.comfy_dir, self.input_dir, self.output_dir = map(Path, (comfy_dir, input_dir, output_dir))
         self.monitor_worker = monitor_worker
+        self.unmonitor_worker = unmonitor_worker
         self.telemetry = telemetry
         self.interval = interval
+        self.idle_retire_seconds = idle_retire_seconds
+        self.max_util = int(os.environ.get("H3TOYBOX_MAX_GPU_UTIL", "85")) if max_util is None else max_util
         self.model_cache = model_cache
+        if model_cache is not None and hasattr(model_cache, "before_evict") and model_cache.before_evict is None:
+            model_cache.before_evict = self.free_primary
         self.preparation = None
         self.prepared_jid = None
         self.lock = threading.RLock()
@@ -83,6 +89,8 @@ class AdaptivePool:
         self.active = {}
         self.profiles = {}
         self.blocked = set()
+        self.secondary_warm_profiles = set()
+        self.idle_since = None
         self.proc = None
         self.ready = False
         self.start_deadline = 0
@@ -98,7 +106,16 @@ class AdaptivePool:
     def start(self):
         self.thread.start()
 
-    def submit(self, workflow, profile=None, free_after=False):
+    def free_primary(self):
+        """Release resident/mmapped checkpoints on idle engines before evicting disk cache."""
+        with self.lock:
+            self.retire_secondary()
+        try:
+            self.call(0, "/free", {"unload_models": True, "free_memory": True})
+        except Exception:
+            pass
+
+    def submit(self, workflow, profile=None, free_after=False, priority=False):
         jid = str(uuid.uuid4())
         wf = copy.deepcopy(workflow)
         if "sv" in wf:
@@ -108,7 +125,10 @@ class AdaptivePool:
         with self.lock:
             self.jobs[jid] = {"id": jid, "wf": wf, "profile": profile, "state": "queued",
                               "free_after": free_after, "attempt": 0, "actual": None}
-            self.pending.append(jid)
+            if priority:
+                self.pending.appendleft(jid)
+            else:
+                self.pending.append(jid)
         return jid
 
     def known(self, jid):
@@ -118,6 +138,11 @@ class AdaptivePool:
     def actual_id(self, jid):
         with self.lock:
             return self.jobs.get(jid, {}).get("actual") if jid in self.jobs else jid
+
+    def worker_url(self, jid):
+        with self.lock:
+            worker = self.jobs.get(jid, {}).get("worker")
+            return self.urls[worker] if worker in (0, 1) else self.urls[0]
 
     def history(self, jid):
         with self.lock:
@@ -144,6 +169,9 @@ class AdaptivePool:
                 return False
             if job["state"] == "queued":
                 self.pending.remove(jid)
+                if (self.preparation is not None and self.preparation["jid"] == jid
+                        and self.preparation.get("cancel") is not None):
+                    self.preparation["cancel"].set()
                 self.terminal(job, failed("任务已取消"))
             return True
 
@@ -195,6 +223,7 @@ class AdaptivePool:
                 pass
 
     def retire_secondary(self):
+        had_secondary = self.proc is not None or self.ready
         if self.proc is not None:
             if self.proc.poll() is None:
                 self.proc.terminate()
@@ -205,6 +234,12 @@ class AdaptivePool:
                     self.proc.wait(timeout=5)
             self.proc = None
         self.ready = False
+        self.secondary_warm_profiles.clear()
+        if had_secondary and self.unmonitor_worker is not None:
+            try:
+                self.unmonitor_worker(self.urls[1])
+            except Exception:
+                pass
 
     def dispatch(self, worker, jid, now):
         job = self.jobs[jid]
@@ -287,14 +322,21 @@ class AdaptivePool:
         if self.model_cache is None:
             self.prepared_jid = jid
             return
-        state = {"jid": jid, "error": None, "done": threading.Event()}
+        cancel = threading.Event()
+        state = {"jid": jid, "error": None, "cancelled": False, "cancel": cancel, "done": threading.Event()}
         graph = self.jobs[jid]["wf"]
 
         def work():
             try:
-                self.model_cache.prepare(graph)
+                if getattr(self.model_cache, "supports_job_cancel", False):
+                    self.model_cache.prepare(graph, cancel_event=cancel)
+                else:
+                    self.model_cache.prepare(graph)
             except Exception as exc:
-                state["error"] = str(exc)
+                if cancel.is_set() and type(exc).__name__ == "PreparationCancelled":
+                    state["cancelled"] = True
+                else:
+                    state["error"] = str(exc)
             finally:
                 state["done"].set()
 
@@ -324,25 +366,41 @@ class AdaptivePool:
                     if prep["error"]:
                         self.pending.remove(jid)
                         self.terminal(self.jobs[jid], failed("模型准备失败：" + prep["error"]))
-                    else:
+                    elif not prep["cancelled"]:
                         self.prepared_jid = jid
             if self.wave and not self.active:
                 wave = self.wave
-                # Compare the entire pair, including stagger and startup overhead, to serial.
-                if not wave["ok"] or wave["baseline"] / max(.1, now - wave["started"]) < 1.08:
+                # Do not permanently block on the first cold-start wave that pays
+                # secondary process launch and initial weight loading overhead.
+                if not wave["ok"]:
                     self.blocked.add(wave["key"])
+                elif wave.get("cold"):
+                    self.secondary_warm_profiles.add(wave["key"])
+                elif wave["baseline"] / max(.1, now - wave["started"]) < 1.08:
+                    self.blocked.add(wave["key"])
+                else:
+                    self.secondary_warm_profiles.add(wave["key"])
                 self.wave = None
             if self.wave:
                 self.reason = "parallel"
                 return
             if not self.pending:
                 if not self.active:
-                    self.retire_secondary()
+                    if self.idle_since is None:
+                        self.idle_since = now
+                    if now - self.idle_since >= self.idle_retire_seconds:
+                        self.retire_secondary()
+                else:
+                    self.idle_since = None
                 self.reason = "idle" if not self.active else "serial"
                 return
+            self.idle_since = None
             if not self.active:
-                # Use the warm primary for all unknown/exclusive workloads.
-                self.retire_secondary()
+                # Keep a warm secondary across compatible batches; retire for exclusive or different profiles.
+                next_job = self.jobs[self.pending[0]]
+                if (next_job["profile"] is None or next_job.get("force_serial")
+                        or (self.ready and next_job["profile"] not in self.secondary_warm_profiles)):
+                    self.retire_secondary()
                 try:
                     remote = self.call(0, "/queue")
                     if remote.get("queue_running") or remote.get("queue_pending"):
@@ -374,7 +432,7 @@ class AdaptivePool:
                 return
             if (not key or candidate["profile"] != key or key in self.blocked or self.start_failed
                     or running.get("force_serial") or candidate.get("force_serial")
-                    or running["samples"] < 3 or not can_overlap(profile, self.sample, self.utilization)):
+                    or running["samples"] < 3 or not can_overlap(profile, self.sample, self.utilization, max_util=self.max_util)):
                 self.reason = "serial_safe"
                 return
             if not self.ready:
@@ -383,7 +441,7 @@ class AdaptivePool:
                     self.launch_secondary()
                 return
             # Recheck fresh measurements after process startup, before allocating model weights.
-            if not can_overlap(profile, self.sample, self.utilization):
+            if not can_overlap(profile, self.sample, self.utilization, max_util=self.max_util):
                 return
             second = self.pending.popleft()
             self.dispatch(1, second, now)
@@ -392,6 +450,7 @@ class AdaptivePool:
                 return
             running["parallel"] = self.jobs[second]["parallel"] = True
             self.wave = {"ids": (running["id"], second), "key": key, "ok": True,
+                         "cold": key not in self.secondary_warm_profiles,
                          "baseline": 2 * profile["seconds"], "started": running["started"]}
             self.reason = "parallel"
 

@@ -62,11 +62,17 @@ def _digest(value):
     return value if len(value) == 64 and all(c in "0123456789abcdef" for c in value) else None
 
 
+class PreparationCancelled(RuntimeError):
+    """Raised when the single pending job being prepared is cancelled."""
+
+
 class RuntimeModelCache:
     """Single coordinator: call prepare only between waves, never during inference."""
 
+    supports_job_cancel = True
+
     def __init__(self, comfy_dir, drive_dir, enabled=True, disk_usage=shutil.disk_usage,
-                 min_reserve=20*GIB, reserve_ratio=.15, cache_ratio=.60):
+                 min_reserve=20*GIB, reserve_ratio=.15, cache_ratio=.60, before_evict=None):
         self.comfy = Path(comfy_dir).resolve()
         self.models = self.comfy / "models"
         self.drive = Path(drive_dir).resolve()
@@ -82,6 +88,7 @@ class RuntimeModelCache:
         self.min_reserve = min_reserve
         self.reserve_ratio = reserve_ratio
         self.cache_ratio = cache_ratio
+        self.before_evict = before_evict
         self.entries = {}
         self._lock = Lock()
         self.stopping = Event()
@@ -305,12 +312,17 @@ class RuntimeModelCache:
         disk, reserve, budget = self._limits()
         return self._used() + size <= budget and disk.free >= reserve + size
 
-    def _trim(self, pinned, size):
+    def _trim(self, pinned, size, on_before_evict=None):
         # Least recently used first, excluding weights needed by this job.
         for key in sorted(self.entries, key=lambda k: self.entries[k].get("last_used", 0)):
             if self._fits(size):
                 break
             if key not in pinned and self._local_ok(key):
+                if on_before_evict is not None:
+                    on_before_evict()
+                    on_before_evict = None
+                    if self._fits(size):
+                        break
                 try:
                     self._evict(key)
                 except RuntimeError:
@@ -318,7 +330,7 @@ class RuntimeModelCache:
                     continue
         return self._fits(size)
 
-    def _copy(self, key):
+    def _copy(self, key, cancel_event=None):
         source = self._source(key)
         _, local = self._paths(key)
         size = self.entries[key]["size"]
@@ -339,6 +351,8 @@ class RuntimeModelCache:
                 for chunk in iter(lambda: inp.read(8*1024*1024), b""):
                     if self.stopping.is_set():
                         raise RuntimeError("模型缓存准备已停止")
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise PreparationCancelled("当前任务已取消，中止模型缓存复制")
                     disk, reserve, budget = self._limits()
                     if disk.free - len(chunk) < reserve or self._used() + len(chunk) > budget:
                         raise OSError("磁盘安全余量不足")
@@ -367,31 +381,48 @@ class RuntimeModelCache:
         finally:
             partial.unlink(missing_ok=True)
 
-    def prepare(self, workflow):
+    def prepare(self, workflow, cancel_event=None):
         """Called once before dispatch, while both engines are idle."""
         required = self.required(workflow)
         self._report(phase="preparing", name="", copied=0, size=0, fallback=0)
+        unloaded = False
+
+        def release_mmaps():
+            nonlocal unloaded
+            if not unloaded and self.before_evict is not None:
+                unloaded = True
+                try:
+                    self.before_evict()
+                except Exception:
+                    pass
+
         try:
             # Keep currently needed cached weights unless actual free space
             # is already below the reserve; then prefer Drive even for them.
-            self._trim(required, 0)
+            self._trim(required, 0, on_before_evict=release_mmaps)
             if not self._fits(0):
-                self._trim(set(), 0)
+                self._trim(set(), 0, on_before_evict=release_mmaps)
             for key in sorted(required, key=lambda k: (not self._local_ok(k), -self.entries[k]["size"], k)):
                 if self.stopping.is_set():
                     raise RuntimeError("模型缓存准备已停止")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise PreparationCancelled("当前任务已取消，中止模型缓存准备")
                 self._source(key)
                 if self.enabled and self._local_ok(key):
                     self._link(key, to_local=True)
                 else:
                     self._link(key)
-                    cached = (self.enabled and self._trim(required, self.entries[key]["size"])
-                              and self._copy(key))
+                    cached = (self.enabled and self._trim(required, self.entries[key]["size"],
+                                                          on_before_evict=release_mmaps)
+                              and self._copy(key, cancel_event=cancel_event))
                     if not cached:
                         self._report(fallback=self.status()["fallback"] + 1)
                 self.entries[key]["last_used"] = time.time()
             self._save()
             self._refresh(phase="ready", name="", copied=0, size=0)
+        except PreparationCancelled:
+            self._refresh(phase="idle", name="", copied=0, size=0)
+            raise
         except Exception:
             self._refresh(phase="error")
             raise
