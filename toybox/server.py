@@ -47,7 +47,8 @@ OUTPUTS = DATA / "outputs"
 CONFIG_PATH = DATA / "config.json"
 JOBS_PATH = DATA / "jobs.json"
 FOLDERS_PATH = LIBRARY / "folders.json"
-STATS_PATH = DATA / "stats.json"
+VIDEO_PROFILE = os.environ.get("H3TOYBOX_VIDEO_PROFILE", "classic")
+STATS_PATH = DATA / ("stats_quality.json" if VIDEO_PROFILE == "quality" else "stats.json")
 # API keys are kept apart from the settings, so settings can sync to Drive while keys stay local.
 SECRETS_PATH = Path(os.environ.get("H3TOYBOX_SECRETS") or DATA / "secrets.json")
 PORT = int(os.environ.get("H3TOYBOX_PORT", 8190))
@@ -59,6 +60,7 @@ AUDIO_EXT = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 
 DEFAULT_CONFIG = {
     "comfy_url": "http://127.0.0.1:8188",
+    "video_profile": VIDEO_PROFILE,
     "comfy_input_dir": r"F:\CUI\ComfyUI\input",
     "guides": {
         "ref": str(ROOT / "guides" / "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md"),
@@ -197,6 +199,8 @@ def load_config():
     saved = load_json(CONFIG_PATH, {})
     saved.pop("guide_path", None)  # H3 Studio's single-guide key
     cfg = deep_merge(copy.deepcopy(DEFAULT_CONFIG), saved)
+    # The active Colab profile is a runtime choice; old Drive settings cannot override it.
+    cfg["video_profile"] = VIDEO_PROFILE
     secrets = load_json(SECRETS_PATH, {})
     for a, b in API_KEYS:
         if secrets.get(b):
@@ -475,7 +479,8 @@ def estimate(job, st, stats):
     pre = stats["pre"] * lin
     low_step, high_step = stats["low_step"] * att, stats["high_step"] * att
     post = stats["post"] * lin + (12 if job.get("extend") else 0)
-    full = pre + n_low * low_step + stats["transition"] + n_high * high_step + post
+    transition = stats["transition"] if n_low else 0
+    full = pre + n_low * low_step + transition + n_high * high_step + post
     now = time.time()
     if not st or not st.get("started"):
         return "queued", 0, full
@@ -487,7 +492,7 @@ def estimate(job, st, stats):
             remain = max(2.0, post - (now - (st["node_since"] or now)))
             stage = "decode"
         else:
-            remain = max(3.0, pre - elapsed) + n_low * low_step + stats["transition"] + n_high * high_step + post
+            remain = max(3.0, pre - elapsed) + n_low * low_step + transition + n_high * high_step + post
             stage = "prepare"
     else:
         v = steps[-1][1]
@@ -1189,7 +1194,7 @@ def join_clips(first, second, dest):
     cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(first), "-i", str(second), "-filter_complex",
            "[0:a]aresample=48000,aformat=channel_layouts=stereo[a0];[1:a]aresample=48000,aformat=channel_layouts=stereo[a1];"
            "[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[v][a]",
-           "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+           "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "12" if VIDEO_PROFILE == "quality" else "17", "-preset", "veryfast",
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dest)]
     subprocess.run(cmd, check=True, capture_output=True)
 
@@ -1279,6 +1284,9 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             bypass(wf, node_id)
         else:
             node["inputs"]["strength_model"] = round(node["inputs"]["strength_model"] * mult, 4)
+    if cfg.get("video_profile") == "quality":
+        from quality_profile import apply_quality_workflow
+        return wf, apply_quality_workflow(wf)
     return wf, wf[N_SAMPLER]["inputs"]["seed"]
 
 
@@ -1309,16 +1317,19 @@ def generate(cfg, req):
     # Only plain text / keyframe video jobs without reference media or extension
     # are eligible for measured overlap. Unknown workloads remain exclusive.
     profile = None
-    if task == "T2VA" and not src and not any(chosen.values()):
+    # Never speculate with two BF16 workers until this profile has GPU validation.
+    quality = cfg.get("video_profile") == "quality"
+    if not quality and task == "T2VA" and not src and not any(chosen.values()):
         profile = json.dumps([task, size, duration, req.get("fast", True), req.get("intensity", "off")])
     prompt_id = queue_prompt(cfg, wf, profile=profile)
     job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
            "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
            "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
-           "intensity": req.get("intensity", "off"), "skill": req.get("skill") or "", "tray": req.get("tray", []),
+           "intensity": "off" if quality else req.get("intensity", "off"), "skill": req.get("skill") or "", "tray": req.get("tray", []),
            "first_id": req.get("first_id"), "last_id": req.get("last_id"),
-           "fast": bool(req.get("fast", True)), "steps": wf[N_SCHED]["inputs"]["steps"],
-           "transition_step": wf[N_SAMPLER]["inputs"]["transition_step"]}
+           "video_profile": "quality" if quality else "classic",
+           "fast": False if quality else bool(req.get("fast", True)), "steps": wf[N_SCHED]["inputs"]["steps"],
+           "transition_step": 0 if quality else wf[N_SAMPLER]["inputs"]["transition_step"]}
     if src:
         job["extend"] = {"source_id": src["id"], "source_name": src["name"], "tail": src_job["tail_name"],
                          "has_audio": src.get("has_audio", False)}
