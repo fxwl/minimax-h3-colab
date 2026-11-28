@@ -9,7 +9,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "toybox"))
-from quality_profile import QUALITY_MODEL, QUALITY_CLIP, QUALITY_VAE, QUALITY_STEPS
+from quality_profile import (QUALITY_MODEL, QUALITY_CLIP, QUALITY_VAE, QUALITY_STEPS,
+                             BALANCED_MODEL, FAST_MODEL, FAST_FP8_MODEL,
+                             production_spec, production_files, PRODUCTION_MODES)
+from colab_models import file_list, IMAGE_FILES, REWRITER
+from adaptive_pool import can_overlap
 
 
 def server_graph_builder():
@@ -89,6 +93,43 @@ class QualityGraphTest(unittest.TestCase):
         self.assertEqual(graph["261"]["inputs"]["steps"], 8)
         self.assertIn("PRISM_int8", graph["192"]["inputs"]["unet_name"])
 
+    def test_three_modes_graphs(self):
+        for blackwell in (True, False):
+            for mode in PRODUCTION_MODES:
+                with self.subTest(mode=mode, blackwell=blackwell):
+                    self.cfg.update(video_profile=mode, blackwell=blackwell)
+                    spec = production_spec(mode, blackwell)
+                    graph, seed = self.build(self.cfg, "test", self.empty, "T2VA", self.req, (1280, 736))
+                    self.verify_links(graph)
+                    self.assertEqual(seed, 12345)
+                    self.assertEqual(graph["192"]["inputs"]["unet_name"], spec["model"])
+                    self.assertEqual(graph["38"]["inputs"]["clip_name"], spec["clip"])
+                    self.assertEqual(graph["36"]["inputs"]["vae_name"], spec["vae"])
+                    self.assertEqual(graph["sv"]["inputs"]["format.codec.encoding.crf"], spec["crf"])
+                    self.assertEqual(graph["397"]["class_type"], "SamplerCustomAdvanced")
+        self.assertEqual(production_spec("balanced", True)["model"], BALANCED_MODEL)
+        self.assertEqual(production_spec("speed", True)["model"], FAST_MODEL)
+        self.assertEqual(production_spec("speed", False)["model"], FAST_FP8_MODEL)
+
+    def test_model_cache_manifest(self):
+        for blackwell in (True, False):
+            files = file_list(blackwell)
+            self.assertEqual(len(files), len(set(files)))
+            self.assertTrue(set(production_files(blackwell)).issubset(files))
+            self.assertTrue(set(IMAGE_FILES).issubset(files))
+            self.assertIn(REWRITER, files)
+            for mode in PRODUCTION_MODES:
+                self.assertTrue(any(Path(f[1]).name == production_spec(mode, blackwell)["model"] for f in files))
+
+    def test_concurrency_admission(self):
+        sample = {"total": 98304, "used": 25000, "util": 40, "ram_total": 160000, "ram_used": 30000}
+        profile = {"gpu": 27000, "ram": 30000, "seconds": 60}
+        self.assertTrue(can_overlap(profile, sample, [40, 45, 50]))
+        self.assertFalse(can_overlap({"gpu": 60000, "ram": 30000}, sample, [40, 45, 50]))
+        self.assertFalse(can_overlap(profile, sample, [95, 95, 95]))
+        self.assertFalse(can_overlap(None, sample, [40, 45, 50]))
+        self.assertFalse(can_overlap(profile, None, [40, 45, 50]))
+
     def test_notebook_compiles_and_uses_fork(self):
         nb = json.loads((ROOT / "H3_Toybox.ipynb").read_text(encoding="utf-8"))
         for index, cell in enumerate(nb["cells"]):
@@ -96,8 +137,21 @@ class QualityGraphTest(unittest.TestCase):
                 compile("".join(cell["source"]), f"cell-{index}", "exec")
         self.assertEqual(nb["metadata"]["colab"]["gpuType"], "G4")
         self.assertIn("APP_BRANCH = 'quality-colab'", "".join(nb["cells"][1]["source"]))
-        self.assertIn('VIDEO_PROFILE = "quality"', "".join(nb["cells"][2]["source"]))
-        self.assertIn("H3TOYBOX_VIDEO_PROFILE=READY_PROFILE", "".join(nb["cells"][3]["source"]))
+        setup = "".join(nb["cells"][2]["source"])
+        start = "".join(nb["cells"][3]["source"])
+        self.assertIn("使用云盘缓存 = True", setup)
+        self.assertIn("安装图片模型 = True", setup)
+        self.assertIn("安装提示词改写模型 = True", setup)
+        self.assertIn("作品保存到云盘 = True", start)
+        self.assertIn("H3TOYBOX_AVAILABLE_PROFILES=json.dumps(可用生产模式)", start)
+        self.assertIn("H3TOYBOX_ADAPTIVE='1'", start)
+        self.assertIn("H3TOYBOX_VIDEO_PROFILE=默认生产模式", start)
+        html = (ROOT / "toybox/static/index.html").read_text(encoding="utf-8")
+        js = (ROOT / "toybox/static/app.js").read_text(encoding="utf-8")
+        self.assertIn('id="productionMode"', html)
+        self.assertIn('id="batchCount"', html)
+        self.assertIn('api("api/scheduler")', js)
+        self.assertIn("video_profile: state.videoProfile", js)
 
 
 if __name__ == "__main__":
