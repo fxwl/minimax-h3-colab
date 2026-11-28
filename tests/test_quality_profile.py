@@ -131,6 +131,7 @@ class QualityGraphTest(unittest.TestCase):
         for blackwell in (True, False):
             self.assertTrue(set(production_files(blackwell)).issubset(files))
         self.assertEqual(supported_modes(22, 50.8), ("classic",))
+        self.assertEqual(supported_modes(39.5, 81.0), ("balanced", "speed"))
         self.assertEqual(supported_modes(96, 100), PRODUCTION_MODES)
         low = file_list(False, modes=supported_modes(22, 50.8))
         self.assertFalse(any(Path(f[1]).name == QUALITY_MODEL for f in low))

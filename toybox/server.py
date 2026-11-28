@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from http_media import send_file as stream_file
+from json_store import load_json, save_json
 import av
 
 POOL = None
@@ -187,18 +188,6 @@ SKILL_NAMES = {
 }
 
 lock = threading.Lock()
-
-
-def load_json(path, default):
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return copy.deepcopy(default)
-
-
-def save_json(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
 
 
 def deep_merge(base, extra):

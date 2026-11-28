@@ -24,7 +24,7 @@ def supported_modes(vram_gib, ram_gib):
         return ("classic",)
     if vram_gib >= 75 and ram_gib >= 48:
         return PRODUCTION_MODES
-    if vram_gib >= 40 and ram_gib >= 48:
+    if vram_gib >= 38 and ram_gib >= 48:
         return ("balanced", "speed")
     return ("balanced",)
 
