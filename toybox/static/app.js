@@ -725,15 +725,27 @@ async function loadScheduler() {
     const s = await api("api/scheduler");
     el.hidden = !s.enabled;
     if (!s.enabled) return;
-    $("#schedulerState").textContent = s.running > 1 ? "并行生成" : s.running ? "自动调度" : "空闲";
+    $("#schedulerState").textContent = s.reason === "preparing_models" ? "准备模型" : s.running > 1 ? "并行生成" : s.running ? "自动调度" : "空闲";
     $("#schedulerRunning").textContent = s.running ?? 0;
     $("#schedulerQueued").textContent = s.queued ?? 0;
     $("#schedulerWorkers").textContent = s.workers ?? 1;
     const g = s.gpu;
     $("#schedulerGpu").textContent = g ? `显存 ${(g.used/1024).toFixed(1)} / ${(g.total/1024).toFixed(1)} GiB · GPU 利用率 ${g.util}%` : "显卡资源暂不可用，安全串行";
     $("#schedulerBar").style.width = g?.total ? Math.min(100, Math.round(g.used/g.total*100)) + "%" : "0%";
-    const reasons = {learning_serial:"正在采集首次生成资源数据", idle:"空闲，等待任务", serial:"单任务执行，保护生成质量", serial_safe:"当前资源或历史吞吐不适合并发，自动串行", starting_worker:"正在启动额外推理进程", parallel:"资源充足，双任务并行", waiting_engine:"等待推理引擎就绪"};
+    const reasons = {learning_serial:"正在采集首次生成资源数据", idle:"空闲，等待任务", serial:"单任务执行，保护生成质量", serial_safe:"当前资源或历史吞吐不适合并发，自动串行", starting_worker:"正在启动额外推理进程", parallel:"资源充足，双任务并行", waiting_engine:"等待推理引擎就绪", preparing_models:"正在按需准备模型，生成开始前检查磁盘空间"};
     $("#schedulerReason").textContent = reasons[s.reason] || "根据实时资源自动调度";
+    const c = s.disk_cache;
+    $("#schedulerDiskCache").hidden = !c;
+    if (c) {
+      const gb = v => ((v || 0) / 2**30).toFixed(1);
+      $("#schedulerDiskUsage").textContent = `模型缓存 ${gb(c.used)} / ${gb(c.budget)} GiB · 磁盘剩余 ${gb(c.free)} GiB · 安全预留 ${gb(c.reserve)} GiB`;
+      const copying = c.phase === "copying";
+      const percent = copying ? (c.size ? c.copied/c.size : 0) : (c.budget ? c.used/c.budget : 0);
+      $("#schedulerDiskBar").style.width = Math.min(100, Math.round(100*percent)) + "%";
+      $("#schedulerDiskStatus").textContent = copying
+        ? `正在缓存 ${c.name} · ${gb(c.copied)} / ${gb(c.size)} GiB`
+        : `${c.enabled ? "按需缓存 · 最近使用优先保留" : "仅云盘读取"} · 已回收 ${gb(c.evicted)} GiB${c.fallback ? " · " + c.fallback + " 个模型直接读取云盘" : ""}`;
+    }
   } catch(e) {
     $("#schedulerState").textContent = "暂未连接";
     $("#schedulerReason").textContent = "等待调度服务启动。";
