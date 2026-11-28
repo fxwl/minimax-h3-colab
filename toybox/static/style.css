@@ -319,3 +319,15 @@ fieldset select, fieldset input[type=number], fieldset input[type=text], fieldse
 .run .revise { display: flex; gap: 8px; margin-top: 8px; }
 .run .revise input { flex: 1; border: 2.5px solid var(--ink); border-radius: 12px; padding: 6px 10px; font-weight: 700; }
 .run .rlog { font-size: 12px; color: var(--muted); margin-top: 6px; max-height: 90px; overflow: auto; }
+
+/* Production modes and live resource scheduling */
+.production-opt select { font-weight: 800; }
+.scheduler-card { padding: 13px 14px; background: #fffdf6; border: 2px solid var(--ink); border-radius: 14px; display: flex; flex-direction: column; gap: 8px; }
+.scheduler-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+.scheduler-head > span { color: var(--muted); font-size: 12px; font-weight: 700; }
+.scheduler-metrics { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
+.scheduler-metrics > div { display: flex; flex-direction: column; gap: 4px; background: #fff; border: 1px solid #ded9cf; border-radius: 9px; padding: 7px 9px; }
+.scheduler-metrics span { font-size: 11px; color: var(--muted); }
+.scheduler-metrics b { font-size: 21px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.scheduler-track { background: #e9e5de; height: 7px; border-radius: 5px; overflow: hidden; }
+.scheduler-track > div { background: #5891ca; width: 0; height: 100%; transition: width .25s; }
