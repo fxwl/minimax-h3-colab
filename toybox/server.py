@@ -32,6 +32,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from http_media import send_file as stream_file
 import av
 
 POOL = None
@@ -44,6 +45,7 @@ TEMPLATE_PATH = ROOT / "WF.json"
 DATA = Path(os.environ.get("H3TOYBOX_DATA") or ROOT)
 LIBRARY = DATA / "library"
 OUTPUTS = DATA / "outputs"
+COMFY_OUTPUT = Path(os.environ["H3TOYBOX_OUTPUT_DIR"]) if os.environ.get("H3TOYBOX_OUTPUT_DIR") else None
 CONFIG_PATH = DATA / "config.json"
 JOBS_PATH = DATA / "jobs.json"
 FOLDERS_PATH = LIBRARY / "folders.json"
@@ -2007,15 +2009,65 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_file(self, path):
-        if not path.is_file():
-            return self.send_error(404)
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(data)
+        return stream_file(self, path)
+
+    def serve_media(self, url, cfg):
+        if url.path == "/":
+            self.send_file(STATIC / "index.html")
+            return True
+        for prefix, base in (("/static/", STATIC), ("/library/", LIBRARY), ("/outputs/", OUTPUTS)):
+            if url.path.startswith(prefix):
+                self.send_file(safe_child(base, url.path[len(prefix):]))
+                return True
+        if url.path != "/api/view":
+            return False
+
+        params = dict(urllib.parse.parse_qsl(url.query))
+        # Colab and other deployments with a shared output directory can serve the
+        # final file directly. Avoid a second HTTP hop and full-file buffering.
+        if COMFY_OUTPUT is not None and params.get("type", "output") == "output" and set(params) <= {"filename", "subfolder", "type"}:
+            filename = params.get("filename", "")
+            if not filename or "/" in filename or "\\" in filename or Path(filename).suffix.lower() not in (VIDEO_EXT | IMAGE_EXT | AUDIO_EXT):
+                self.send_error(404)
+                return True
+            path = (COMFY_OUTPUT / params.get("subfolder", "") / filename).resolve()
+            if COMFY_OUTPUT.resolve() not in path.parents:
+                self.send_error(404)
+                return True
+            self.send_file(path)
+            return True
+
+        # Preserve compatibility with separately installed ComfyUI. Forward
+        # the range request; if its server ignores ranges, stream its 200 response.
+        headers = {k: self.headers[k] for k in ("Range", "If-Range", "If-None-Match", "If-Modified-Since") if self.headers.get(k)}
+        req = urllib.request.Request(cfg["comfy_url"].rstrip("/") + "/view?" +
+                                     urllib.parse.urlencode(params), headers=headers, method=self.command)
+        try:
+            response = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        with response as r:
+            self.send_response(r.status)
+            for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"):
+                if r.headers.get(k):
+                    self.send_header(k, r.headers[k])
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD" and r.status not in (204, 304):
+                try:
+                    shutil.copyfileobj(r, self.wfile, length=256 * 1024)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+        return True
+
+    def do_HEAD(self):
+        url = urllib.parse.urlparse(self.path)
+        try:
+            if not self.serve_media(url, load_config()):
+                self.send_error(405)
+        except (ValueError, OSError):
+            self.send_error(404)
 
     def body_json(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -2024,14 +2076,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         cfg = load_config()
         try:
-            if url.path == "/":
-                return self.send_file(STATIC / "index.html")
-            if url.path.startswith("/static/"):
-                return self.send_file(safe_child(STATIC, url.path[len("/static/"):]))
-            if url.path.startswith("/library/"):
-                return self.send_file(safe_child(LIBRARY, url.path[len("/library/"):]))
-            if url.path.startswith("/outputs/"):
-                return self.send_file(safe_child(OUTPUTS, url.path[len("/outputs/"):]))
+            if self.serve_media(url, cfg):
+                return
             if url.path == "/api/folders":
                 return self.send_json(load_json(FOLDERS_PATH, []))
             if url.path == "/api/library":
@@ -2053,16 +2099,6 @@ class Handler(BaseHTTPRequestHandler):
                 info = comfy(cfg, "/object_info/CLIPLoader")
                 names = info["CLIPLoader"]["input"]["required"]["clip_name"][0]
                 return self.send_json([n for n in names if "qwen3.5" in n.lower() or "rewriter" in n.lower()])
-            if url.path == "/api/view":
-                q = urllib.parse.urlencode(dict(urllib.parse.parse_qsl(url.query)))
-                with urllib.request.urlopen(cfg["comfy_url"].rstrip("/") + "/view?" + q) as r:
-                    data = r.read()
-                    ctype = r.headers.get("Content-Type", "video/mp4")
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                return self.wfile.write(data)
             self.send_error(404)
         except Exception as e:
             self.send_json({"error": str(e)}, 500)
