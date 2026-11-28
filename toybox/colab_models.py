@@ -241,19 +241,31 @@ def download_memory():
     return total, available
 
 
+MAX_DOWNLOAD_WORKERS = 6
+DOWNLOAD_ADMISSION_INTERVAL = 2.0
+
+
 def download_cap(total, accelerate):
-    """Conservative ceiling; actual admissions also check live free memory."""
-    if not accelerate:
-        return 1
-    return 3 if total >= 20 * GIB else 2 if total >= 10 * GIB else 1
+    """File downloads are not model inference: don't tier slots by RAM size."""
+    return MAX_DOWNLOAD_WORKERS if accelerate and total > 0 else 1
+
+
+def download_memory_required(total, active):
+    """Live headroom plus conservative startup allowance per active transfer.
+
+    These are admission estimates, not measurements or hard memory limits.
+    Available memory already excludes resident Xet buffers; the extra margin
+    protects against delayed allocations after concurrent transfers start.
+    """
+    reserve = max(2.5 * GIB, min(6 * GIB, total * .15))
+    return int(reserve + .75 * GIB * (active + 1))
 
 
 def can_start_download(total, available, active, accelerate=True):
     cap = download_cap(total, accelerate)
     if active >= cap:
         return False
-    # Retain headroom for the OS, Xet buffers and one Drive writer.
-    return available >= (2.5, 5.5, 8.0)[active] * GIB
+    return available >= download_memory_required(total, active)
 
 
 def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=True,
@@ -262,7 +274,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     """Write checkpoints directly to the mounted Drive, with resumable staging.
 
     No GPU check or ComfyUI dependency. Separate download and archive pools
-    overlap up to three admitted downloads with one serialized Drive writer.
+    overlap up to six admitted downloads with one serialized Drive writer.
     Existing complete Drive files are never deleted. The manifest records byte
     lengths and remote identity; it does not claim full SHA256 verification.
     """
@@ -446,7 +458,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     first_error = None
     last_start = 0.0
     # Avoid filling RAM by launching all workers before Xet allocates buffers.
-    admission_interval = 1.5
+    admission_interval = DOWNLOAD_ADMISSION_INTERVAL
     archive_backlog = 4
     progress.start_reporter()
     try:
@@ -544,6 +556,8 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                                    archive_jobs=len(archiving),
                                    total_ram=total_ram,
                                    available_ram=available_ram,
+                                   memory_required=download_memory_required(total_ram, len(downloading)),
+                                   memory_admission=can_start_download(total_ram, available_ram, len(downloading), accelerate),
                                    free_disk=free_disk,
                                    reserved_disk=sum(amount for _, _, amount in downloading.values()),
                                    direct_drive=direct_busy)
@@ -553,7 +567,7 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                     wait(active, timeout=1, return_when=FIRST_COMPLETED)
                 elif queue:
                     if not memory_ok:
-                        raise RuntimeError("当前可用内存不足 2.5 GiB，已保留所有下载文件。请关闭其他程序后重试。")
+                        raise RuntimeError(f"当前可用内存 {available_ram/GIB:.1f} GiB，启动下一个下载需保留约 {download_memory_required(total_ram, len(downloading))/GIB:.1f} GiB。已保留所有下载文件，请关闭其他程序后重试。")
                     raise RuntimeError("下载调度无法继续，请检查磁盘及云盘状态。")
         if first_error is not None:
             raise first_error
