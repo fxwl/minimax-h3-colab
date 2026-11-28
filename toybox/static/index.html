@@ -104,7 +104,7 @@
         <input id="seconds" type="range" min="3" max="15" step="1" value="10">
       </div>
       <div class="opt" data-only="video agent">
-        <label>動作強度 <span class="tip" title="關：只套用文戲 LoRA；開啟：套用全部 LoRA，動作 LoRA 強度依等級縮放">?</span></label>
+        <label id="intensityLabel">動作強度 <span class="tip" title="關：只套用文戲 LoRA；開啟：套用全部 LoRA，動作 LoRA 強度依等級縮放">?</span></label>
         <div class="seg" id="intensitySeg">
           <button data-v="off" class="active">關（文戲）</button><button data-v="low">低</button><button data-v="mid">中</button><button data-v="high">高</button>
         </div>
@@ -114,8 +114,9 @@
         <select id="skill"><option value="">不使用</option></select>
       </div>
       <div class="opt" data-only="video">
-        <label>速度</label>
-        <label class="switch"><input id="fastMode" type="checkbox" checked><span></span> ⚡ 快速模式 <small class="hint" id="fastHint">8 步</small></label>
+        <label id="videoQualityLabel">速度</label>
+        <label class="switch" id="fastControl"><input id="fastMode" type="checkbox" checked><span></span> ⚡ 快速模式 <small class="hint" id="fastHint">8 步</small></label>
+        <span class="hint" id="qualityHint" hidden>極致畫質 · TriPRISM BF16 / 原生解析度 / 8 步</span>
       </div>
       <div class="opt" data-only="video image">
         <label>Seed（空白＝隨機）</label>
