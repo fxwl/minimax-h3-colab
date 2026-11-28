@@ -1,3 +1,17 @@
+# H3 Toybox — 極致畫質 / Colab G4
+
+本分支預設使用 **TriPRISM BF16 + Qwen3-VL 32B BF16 + FP16 影片 VAE + FP32 音訊 VAE**。保留原版素材庫、改寫、首尾幀、參考素材、影片續寫與 Google Drive 儲存。使用原生解析度的單階段採樣（初始 8 步配方）、完整注意力及 H.264 CRF 12，移除與舊 PRISM 綁定的 LoRA、稀疏注意力、語意橋及低解析度放大。
+
+[**在 Colab 開啟極致畫質版**](https://colab.research.google.com/github/fxwl/minimax-h3-colab/blob/quality-colab/H3_Toybox.ipynb)
+
+- 建議 G4 96GB、高 RAM；A100/H100 80GB 尚需驗證。基本權重約 98 GB，另需改寫模型及工作空間。選用生圖獨立保留原相容權重，預設不下載以節省磁碟。
+- ② 預設 quality；改選 classic 並重跑 ②③即可使用原版及智能並行。品質模式為單 Worker，不自動降低權重精度或解析度。
+- 先測試 720P、5 秒，成功後再增加解析度及時長。相同素材、提示詞及 Seed 做 A/B 對照。這是待實測的高精度候選方案，而非已證實優於原版的模型。
+- 權重：[TriPRISM](https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism)、[Comfy-Org H3](https://huggingface.co/Comfy-Org/MiniMax-H3)。使用前遵守各模型授權。
+- 執行 `python tools/build_notebooks.py` 重新產生筆記本；測試 `python -m unittest discover -s tests -v`。
+
+---
+
 # MiniMax H3 × ComfyUI on Google Colab
 
 在 Google Colab 上用 L4 GPU 跑 **MiniMax H3**（影音一起生成的影片模型），不用自己的顯卡。
@@ -7,7 +21,7 @@
 |---|---|---|
 | **H3_Basic_ComfyUI** | 基礎學習：裝好 ComfyUI＋H3 模型組，**不帶工作流**，自己拉節點 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dseditor/minimax-h3-colab/blob/main/H3_Basic_ComfyUI.ipynb) |
 | **H3_Digital_Human** | 數字人：一張人物照＋一段提示詞 → 會說話的影片；也可以交給桌面版 AI 用 skill 生成 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dseditor/minimax-h3-colab/blob/main/H3_Digital_Human.ipynb) |
-| **H3_Toybox** 🧸 | 可愛的網頁前端：參考生成／頭尾格／純文字／延伸影片＋提示詞改寫與剩餘時間；🖼 **選用的圖片分頁**（P-H3-Image 掛在同一顆 H3 上：文生圖、最多 8 張圖編輯，多約 10 GB）；🤖 短片 Agent（Gemini）。只開網頁，不用碰 ComfyUI 介面（約 50 GB 模型，加生圖約 60 GB） | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dseditor/minimax-h3-colab/blob/main/H3_Toybox.ipynb) |
+| **H3_Toybox** 🧸 | 可愛的網頁前端：參考生成／頭尾格／純文字／延伸影片＋提示詞改寫與剩餘時間；🖼 **選用的圖片分頁**（P-H3-Image 掛在同一顆 H3 上：文生圖、最多 8 張圖編輯，多約 10 GB）；🤖 短片 Agent（Gemini）。只開網頁，不用碰 ComfyUI 介面（約 50 GB 模型，加生圖約 60 GB） | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/fxwl/minimax-h3-colab/blob/quality-colab/H3_Toybox.ipynb) |
 
 > 一律從上面的按鈕開啟：筆記本改版只要更新這個 repo，按鈕永遠開到最新版，不必再傳新的分享網址。
 
