@@ -6,6 +6,7 @@ file's apparent size or compressed Xet network bytes as completed weights.
 import json
 import threading
 import time
+import sys
 
 
 class DownloadProgress:
@@ -34,7 +35,7 @@ class DownloadProgress:
             r = self.rows[name]
             if stage is not None:
                 r["stage"] = stage
-            if done is not None:
+            if done is not None and (stage is not None or r["stage"] not in ("cached", "complete")):
                 r["done"] = min(r["size"], max(0, int(done)))
             if archive is not None:
                 r["archive"] = min(r["size"], max(0, int(archive)))
@@ -112,7 +113,8 @@ class DownloadProgress:
                        "count": len(rows),
                        "completed": sum(r["stage"] in ("cached", "complete") for r in rows),
                        "elapsed": round(now-self.start), "rows": rows}
-            print(self.prefix + json.dumps(payload, ensure_ascii=False), flush=True)
+            sys.stdout.write(self.prefix + json.dumps(payload, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
 
     def start_reporter(self):
         if not self.enabled:
