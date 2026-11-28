@@ -220,15 +220,19 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     Existing complete files are never deleted. The manifest records exact byte
     lengths and remote identity; it does not claim full SHA256 verification.
     """
-    # Avoid xet's extra local cache during a Drive-only download. This function
-    # is normally run in a fresh Python process with these env variables set.
-    os.environ["HF_HUB_DISABLE_XET"] = "1"
-    os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
-    from huggingface_hub import get_hf_file_metadata, hf_hub_url, hf_hub_download
-
+    # The BF16 encoder exceeds the Hub's ordinary HTTP download size limit.
+    # Keep Xet enabled, put its cache on Drive, and use sequential reconstruction
+    # for the mounted filesystem. Notebook entrypoints set these before importing HF.
     cache = Path(cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
     staging = cache / ".downloads"
+    os.environ["HF_HUB_DISABLE_XET"] = "0"
+    os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
+    os.environ["HF_XET_CACHE"] = str(staging / ".xet-cache")
+    os.environ["HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY"] = "1"
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+    from huggingface_hub import get_hf_file_metadata, hf_hub_url, hf_hub_download
     manifest = _manifest(cache)
     files = all_cache_files(include_image, include_rewriter) if files is None else list(dict.fromkeys(files))
     token = os.environ.get("HF_TOKEN") or None
@@ -247,7 +251,10 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         if not download_missing:
             raise RuntimeError(f"云盘缺少已验证模型 {basename}，请先运行模型预下载。")
         print(f"检查模型：{basename}", flush=True)
-        meta = get_hf_file_metadata(hf_hub_url(repo, name), token=token)
+        try:
+            meta = get_hf_file_metadata(hf_hub_url(repo, name), token=token)
+        except Exception as exc:
+            raise RuntimeError(f"模型元数据检查失败：{repo}/{name}；{type(exc).__name__}。请检查远端文件路径、HF_TOKEN 和网络。") from exc
         if not meta.size or not meta.commit_hash:
             raise RuntimeError(f"无法确认模型大小或版本：{repo}/{name}")
         if cached.exists() and not valid(cached, meta.size):
@@ -277,9 +284,20 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                 repo_stage = staging / repo.replace("/", "--")
                 repo_stage.mkdir(parents=True, exist_ok=True)
                 print(f"[{i}/{len(plan)}] 直接下载到云盘：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
-                got = Path(hf_hub_download(repo_id=repo, filename=name, revision=revision,
-                                           local_dir=str(repo_stage), token=token,
-                                           cache_dir=str(staging / ".hub-cache")))
+                if size >= 50_000_000_000:
+                    try:
+                        import hf_xet
+                        from huggingface_hub import constants
+                        if constants.HF_HUB_DISABLE_XET:
+                            raise RuntimeError("Xet 已被禁用，请重新运行最新版 Notebook。")
+                    except ImportError as exc:
+                        raise RuntimeError("大于 50GB 的模型需要 hf_xet，请运行最新版 Notebook 安装依赖。") from exc
+                try:
+                    got = Path(hf_hub_download(repo_id=repo, filename=name, revision=revision,
+                                               local_dir=str(repo_stage), token=token,
+                                               cache_dir=str(staging / ".hub-cache")))
+                except Exception as exc:
+                    raise RuntimeError(f"下载失败：{repo}/{name}（{size/GIB:.1f} GiB）；{type(exc).__name__}。已完成文件保留，检查下方原始错误后重试。") from exc
                 if not valid(got, size):
                     raise RuntimeError(f"下载不完整：{name}；重新运行可继续。")
                 if cached.exists():
