@@ -3,7 +3,9 @@ import os
 import shutil
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import threading
+from download_progress import DownloadProgress
 from pathlib import Path
 
 from quality_profile import production_files, PRODUCTION_MODES, OFFICIAL_REPO
@@ -215,7 +217,7 @@ def _record_matches(record, repo, name, cached):
 
 def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=True,
                    local_models=None, download_missing=True, accelerate=False,
-                   staging_root=None):
+                   staging_root=None, show_progress=False):
     """Write checkpoints directly to the mounted Drive, with resumable staging.
 
     No GPU check or ComfyUI dependency. Optional bounded local staging overlaps
@@ -235,22 +237,20 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     os.environ["HF_HUB_DISABLE_XET"] = "0"
     os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
     os.environ["HF_XET_CACHE"] = str((local_stage or staging) / ".xet-cache")
+    try:
+        ram = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines()
+                       if x.startswith("MemAvailable:"))) / 2**20
+    except (OSError, ValueError, StopIteration):
+        ram = 0
+    workers = 2 if accelerate and ram >= 24 else 1
+    # Xet already downloads chunks concurrently. Avoid combining two file
+    # workers with maximum-bandwidth/high-memory Xet settings.
+    high_performance = accelerate and workers == 1 and ram >= 64
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1" if high_performance else "0"
+    if show_progress:
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
     if accelerate:
-        # Older Xet high-performance settings can need 64 GiB RAM.
-        # Recent versions size their buffers adaptively; use conservatively.
-        try:
-            from importlib.metadata import version
-            import re
-            version_parts = tuple(int(x) for x in re.findall(r"\d+", version("hf_xet"))[:3])
-            ram = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines()
-                           if x.startswith("MemAvailable:"))) / 2**20
-            high_performance = ram >= (24 if version_parts >= (1, 7, 0) else 64)
-        except (OSError, ValueError, ImportError, StopIteration):
-            high_performance = False
-        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1" if high_performance else "0"
-        print(f"高速模式：本地剩余 {shutil.disk_usage(local_stage).free/GIB:.1f} GiB；Xet 高性能设置 {'开启' if high_performance else '自动默认'}", flush=True)
-    else:
-        os.environ["HF_XET_HIGH_PERFORMANCE"] = "0"
+        print(f"智能并发：最多 {workers} 个文件任务，自动按磁盘容量调度；本地剩余 {shutil.disk_usage(local_stage).free/GIB:.1f} GiB", flush=True)
     os.environ["HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY"] = "1"
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
@@ -290,30 +290,51 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
     # Drive mounts may report a filesystem quota rather than Google's actual
     # shared account quota. Partially downloaded files can already occupy it.
     print(f"云盘报告剩余空间：{shutil.disk_usage(cache).free/GIB:.1f} GiB（仅供参考）", flush=True)
+    progress = DownloadProgress(plan, enabled=show_progress)
+    drive_lock = threading.Lock()
+    reserve = 12 * GIB
+
     def record(item):
         repo, name, _, cached, size, revision = item
         if not valid(cached, size):
             raise RuntimeError(f"云盘模型未完成：{cached.name}")
         manifest[cached.name] = {"repo": repo, "name": name, "size": size, "revision": revision}
         _save_manifest(cache, manifest)
+        progress.change(cached.name, "complete", done=size, archive=size)
 
     def archive(source, cached, size, remove_local):
-        started = time.monotonic()
-        if not valid(cached, size):
-            if cached.exists():
-                raise RuntimeError(f"云盘同名模型大小不符：{cached}")
-            print(f"正在归档到云盘：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
-            atomic_copy(source, cached)
-        if not valid(cached, size):
-            raise RuntimeError(f"云盘归档校验失败：{cached.name}")
-        if remove_local:
-            source.unlink()
-        rate = size / max(.01, time.monotonic()-started) / 1e6
-        print(f"云盘归档完成：{cached.name}，平均复制 {rate:.1f} MB/s", flush=True)
+        progress.change(cached.name, "waiting_archive", done=size)
+        with drive_lock:
+            progress.change(cached.name, "archiving", archive=0)
+            started = time.monotonic()
+            if not valid(cached, size):
+                if cached.exists():
+                    raise RuntimeError(f"云盘同名模型大小不符：{cached}")
+                print(f"归档到云盘：{cached.name}", flush=True)
+                partial = cached.with_name(cached.name + ".partial")
+                copied = 0
+                # Do not delete an intact local download if archiving fails.
+                with source.open("rb") as inp, partial.open("wb") as out:
+                    while True:
+                        chunk = inp.read(8 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        copied += len(chunk)
+                        progress.change(cached.name, archive=copied)
+                if copied != size or not valid(partial, size):
+                    raise RuntimeError(f"云盘归档校验失败：{cached.name}")
+                partial.replace(cached)
+            if not valid(cached, size):
+                raise RuntimeError(f"云盘归档校验失败：{cached.name}")
+            progress.change(cached.name, "verifying", archive=size)
+            if remove_local:
+                source.unlink()
+            rate = size / max(.01, time.monotonic()-started) / 1e6
+            print(f"云盘归档完成：{cached.name}，平均复制 {rate:.1f} MB/s", flush=True)
 
     def existing_drive_stage(repo_stage, name):
-        # Preserve existing in-progress downloads instead of changing their
-        # destination mid-file. HF stores partial files below .cache.
+        # Never use the apparent size of an incomplete Xet file as progress.
         target = repo_stage / name
         metadata_dir = repo_stage / ".cache/huggingface/download" / Path(name).parent
         if target.exists():
@@ -323,85 +344,125 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
         except OSError:
             return True
 
-    reserve = 12 * GIB
-    pending = None
-    pending_item = None
-    def finish_upload():
-        nonlocal pending, pending_item
-        if pending is not None:
-            pending.result()
-            record(pending_item)
-            pending, pending_item = None
-
-    # Exactly one archive in flight. A second model may download while the
-    # previous one is copied, but only if disk has room for its entire size.
-    # Local files are removed only after a verified Drive copy.
-    with ThreadPoolExecutor(max_workers=1) as uploader:
-        for i, item in enumerate(plan, 1):
-            repo, name, folder, cached, size, revision = item
-            if pending is not None and pending.done():
-                finish_upload()
-            if valid(cached, size):
-                print(f"[{i}/{len(plan)}] 已缓存：{cached.name}", flush=True)
-                record(item)
-                continue
-
-            candidate = Path(local_models) / folder / cached.name if local_models else None
-            if valid(candidate, size):
-                finish_upload()
-                print(f"[{i}/{len(plan)}] 复用本地模型：{cached.name}", flush=True)
-                pending = uploader.submit(archive, candidate, cached, size, False)
-                pending_item = item
-                continue
-            if not download_missing:
-                raise RuntimeError(f"云盘缺少模型：{cached.name}")
-
-            repo_stage = staging / repo.replace("/", "--")
-            local_repo = local_stage / repo.replace("/", "--") if local_stage is not None else None
-            use_local = False
-            if local_repo is not None and not existing_drive_stage(repo_stage, name):
-                staged = local_repo / name
-                if not valid(staged, size) and shutil.disk_usage(local_stage).free < size + reserve:
-                    finish_upload()
-                use_local = valid(staged, size) or shutil.disk_usage(local_stage).free >= size + reserve
-            if use_local:
-                repo_stage = local_repo
-                print(f"[{i}/{len(plan)}] 高速下载到本地：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
-            else:
-                finish_upload()
-                print(f"[{i}/{len(plan)}] 继续或直接下载到云盘：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
+    def process(item, location, candidate=None):
+        repo, name, _, cached, size, revision = item
+        try:
+            if candidate is not None:
+                archive(candidate, cached, size, False)
+                return
+            use_local = location == "local"
+            repo_stage = (local_stage if use_local else staging) / repo.replace("/", "--")
             repo_stage.mkdir(parents=True, exist_ok=True)
-
-            if size >= 50_000_000_000:
-                try:
-                    import hf_xet
-                    from huggingface_hub import constants
-                    if constants.HF_HUB_DISABLE_XET:
-                        raise RuntimeError("Xet 已被禁用，请重新运行最新版 Notebook。")
-                except ImportError as exc:
-                    raise RuntimeError("大于 50GB 的模型需要 hf_xet，请运行最新版 Notebook 安装依赖。") from exc
-            started = time.monotonic()
-            try:
+            def transfer():
+                progress.change(cached.name, "downloading", done=0)
+                print(f"{'高速下载到本地' if use_local else '继续或直接下载到云盘'}：{cached.name} ({size/GIB:.1f} GiB)", flush=True)
+                if size >= 50_000_000_000:
+                    try:
+                        import hf_xet
+                        from huggingface_hub import constants
+                        if constants.HF_HUB_DISABLE_XET:
+                            raise RuntimeError("Xet 已被禁用，请重新运行最新版 Notebook。")
+                    except ImportError as exc:
+                        raise RuntimeError("大于 50GB 的模型需要 hf_xet。") from exc
+                kwargs = {}
+                if show_progress:
+                    kwargs["tqdm_class"] = progress.bar_class(cached.name)
+                started = time.monotonic()
                 got = Path(hf_hub_download(repo_id=repo, filename=name, revision=revision,
                                            local_dir=str(repo_stage), token=token,
-                                           cache_dir=str((local_stage if use_local else staging) / ".hub-cache")))
-            except Exception as exc:
-                raise RuntimeError(f"下载失败：{repo}/{name}（{size/GIB:.1f} GiB）；{type(exc).__name__}。已完成文件保留，检查原始错误后重试。") from exc
-            if not valid(got, size):
-                raise RuntimeError(f"下载不完整：{name}；重新运行可继续。")
-            print(f"下载就绪：{cached.name}，本次平均 {size/max(.01,time.monotonic()-started)/1e6:.1f} MB/s（含缓存）", flush=True)
+                                           cache_dir=str((local_stage if use_local else staging) / ".hub-cache"),
+                                           **kwargs))
+                if not valid(got, size):
+                    raise RuntimeError(f"下载不完整：{name}；重新运行可继续。")
+                progress.change(cached.name, done=size)
+                print(f"下载就绪：{cached.name}，平均 {size/max(.01,time.monotonic()-started)/1e6:.1f} MB/s（含缓存）", flush=True)
+                return got
             if use_local:
-                finish_upload()
-                pending = uploader.submit(archive, got, cached, size, True)
-                pending_item = item
+                got = transfer()
+                archive(got, cached, size, True)
             else:
-                if cached.exists():
-                    if not valid(cached, size):
-                        raise RuntimeError(f"同名模型发生冲突：{cached}")
-                else:
-                    got.replace(cached)
-                record(item)
-        finish_upload()
+                progress.change(cached.name, "waiting_drive")
+                # One Drive writer at a time, including direct downloads.
+                with drive_lock:
+                    got = transfer()
+                    if cached.exists():
+                        if not valid(cached, size):
+                            raise RuntimeError(f"同名模型发生冲突：{cached}")
+                    else:
+                        got.replace(cached)
+                    progress.change(cached.name, "verifying", archive=size)
+        except Exception as exc:
+            progress.change(cached.name, "error")
+            raise RuntimeError(f"模型处理失败：{repo}/{name}；{type(exc).__name__}。已完成文件保留，请查看原始异常后重试。") from exc
+
+    # Two independent file jobs at most, with one serialized Drive write lane.
+    # Reserve the full size of every admitted local job until it completes.
+    # This intentionally double-counts already written active bytes: safer than
+    # oversubscribing the disk when two Xet jobs allocate simultaneously.
+    queue = []
+    for item in plan:
+        if valid(item[3], item[4]):
+            record(item)
+            progress.change(item[3].name, "cached")
+        else:
+            queue.append(item)
+    active = {}
+    first_error = None
+    progress.start_reporter()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while queue or active:
+                for future in list(active):
+                    if future.done():
+                        item, _, _ = active.pop(future)
+                        try:
+                            future.result()
+                            record(item)
+                        except Exception as exc:
+                            first_error = first_error or exc
+                            progress.change(item[3].name, "error")
+                if first_error is not None:
+                    queue.clear()
+                while queue and len(active) < workers:
+                    reserved = sum(amount for _, _, amount in active.values())
+                    drive_busy = any(location != "local" for _, location, _ in active.values())
+                    selected = None
+                    for idx, item in enumerate(queue):
+                        repo, name, folder, cached, size, _ = item
+                        candidate = Path(local_models) / folder / cached.name if local_models else None
+                        if valid(candidate, size):
+                            if not drive_busy:
+                                selected = (idx, "archive", candidate, 0)
+                                break
+                            continue
+                        drive_stage = staging / repo.replace("/", "--")
+                        # An old direct download takes precedence, preserving its
+                        # resumable partial state. Otherwise prefer local staging.
+                        if local_stage is not None and not existing_drive_stage(drive_stage, name):
+                            staged = local_stage / repo.replace("/", "--") / name
+                            need = 0 if valid(staged, size) else size
+                            if shutil.disk_usage(local_stage).free >= reserve + reserved + need:
+                                selected = (idx, "local", None, need)
+                                break
+                        # If local space is temporarily occupied, do not start
+                        # another huge direct write; try smaller work or wait.
+                        if not drive_busy and not any(loc == "local" for _, loc, _ in active.values()):
+                            selected = (idx, "drive", None, 0)
+                            break
+                    if selected is None:
+                        break
+                    idx, location, candidate, amount = selected
+                    item = queue.pop(idx)
+                    future = pool.submit(process, item, location, candidate)
+                    active[future] = (item, location, amount)
+                if active:
+                    wait(tuple(active), timeout=1, return_when=FIRST_COMPLETED)
+                elif queue:
+                    raise RuntimeError("下载调度无法继续，请检查磁盘空间。")
+        if first_error is not None:
+            raise first_error
+    finally:
+        progress.close()
     print("✅ 云盘模型全部就绪。可以关闭本次运行环境；下次启动无需重新下载已缓存模型。", flush=True)
     return [p[3] for p in plan]
 
