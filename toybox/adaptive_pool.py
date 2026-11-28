@@ -66,7 +66,7 @@ def is_oom(entry):
 
 class AdaptivePool:
     def __init__(self, request, primary, client_id, comfy_dir, input_dir, output_dir,
-                 monitor_worker, telemetry=resources, interval=1.5):
+                 monitor_worker, telemetry=resources, interval=1.5, model_cache=None):
         self.request = request
         self.urls = [primary, "http://127.0.0.1:8189"]
         self.client_id = client_id
@@ -74,6 +74,9 @@ class AdaptivePool:
         self.monitor_worker = monitor_worker
         self.telemetry = telemetry
         self.interval = interval
+        self.model_cache = model_cache
+        self.preparation = None
+        self.prepared_jid = None
         self.lock = threading.RLock()
         self.pending = deque()
         self.jobs = {}
@@ -129,7 +132,8 @@ class AdaptivePool:
         with self.lock:
             return {"enabled": True, "running": len(self.active), "queued": len(self.pending),
                     "workers": 1 + int(self.ready), "reason": self.reason,
-                    "gpu": dict(self.sample) if self.sample else None}
+                    "gpu": dict(self.sample) if self.sample else None,
+                    "disk_cache": self.model_cache.status() if self.model_cache else None}
 
     def cancel_pending(self, jid):
         with self.lock:
@@ -273,6 +277,32 @@ class AdaptivePool:
                     pass
             self.terminal(job, entry)
 
+    def begin_prepare(self, jid):
+        """Stage requested disk weights in a background thread while engines idle.
+
+        The job remains pending, and the scheduler lock is not held during
+        potentially slow Drive reads. No other job is dispatched until this
+        preparation finishes, even if the pending job is cancelled.
+        """
+        if self.model_cache is None:
+            self.prepared_jid = jid
+            return
+        state = {"jid": jid, "error": None, "done": threading.Event()}
+        graph = self.jobs[jid]["wf"]
+
+        def work():
+            try:
+                self.model_cache.prepare(graph)
+            except Exception as exc:
+                state["error"] = str(exc)
+            finally:
+                state["done"].set()
+
+        state["thread"] = threading.Thread(target=work, daemon=True, name="model-disk-cache")
+        self.preparation = state
+        self.reason = "preparing_models"
+        state["thread"].start()
+
     def tick(self):
         now = time.monotonic()
         self.sample = self.telemetry()
@@ -283,6 +313,19 @@ class AdaptivePool:
                 self.utilization.clear()
             self.check_secondary()
             self.observe(now)
+            if self.preparation is not None:
+                prep = self.preparation
+                if not prep["done"].is_set():
+                    self.reason = "preparing_models"
+                    return
+                self.preparation = None
+                jid = prep["jid"]
+                if jid in self.pending:
+                    if prep["error"]:
+                        self.pending.remove(jid)
+                        self.terminal(self.jobs[jid], failed("模型准备失败：" + prep["error"]))
+                    else:
+                        self.prepared_jid = jid
             if self.wave and not self.active:
                 wave = self.wave
                 # Compare the entire pair, including stagger and startup overhead, to serial.
@@ -308,6 +351,11 @@ class AdaptivePool:
                 except Exception:
                     self.reason = "waiting_engine"
                     return
+                jid = self.pending[0]
+                if self.model_cache is not None and self.prepared_jid != jid:
+                    self.begin_prepare(jid)
+                    return
+                self.prepared_jid = None
                 self.utilization.clear()
                 self.dispatch(0, self.pending.popleft(), now)
                 self.reason = "serial"
@@ -318,6 +366,12 @@ class AdaptivePool:
             candidate = self.jobs[self.pending[0]]
             key = running["profile"]
             profile = self.profiles.get(key)
+            # A second worker can only use the already prepared paths.
+            # Never modify a model link or evict a cache while a job is active.
+            if self.model_cache is not None and not (
+                    self.model_cache.required(candidate["wf"]) <= self.model_cache.required(running["wf"])):
+                self.reason = "serial_safe"
+                return
             if (not key or candidate["profile"] != key or key in self.blocked or self.start_failed
                     or running.get("force_serial") or candidate.get("force_serial")
                     or running["samples"] < 3 or not can_overlap(profile, self.sample, self.utilization)):
@@ -351,5 +405,10 @@ class AdaptivePool:
 
     def close(self):
         self.stopping.set()
+        if self.model_cache is not None:
+            self.model_cache.cancel()
         with self.lock:
             self.retire_secondary()
+            prep = self.preparation
+        if prep is not None:
+            prep["thread"].join(timeout=10)
