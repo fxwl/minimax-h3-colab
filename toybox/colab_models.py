@@ -414,6 +414,14 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
                     raise RuntimeError(f"模型 SHA-256 校验失败，保留本地和云盘暂存：{cached.name}")
                 checksums[cached.name] = actual
                 partial.replace(cached)
+            else:
+                # A second writer may have published this path. Never discard
+                # the local file merely because its length matches.
+                actual = sha256_file(cached)
+                expected = checksums.get(cached.name)
+                if (expected and actual != expected) or sha256_file(source) != actual:
+                    raise RuntimeError(f"云盘已有不同内容的同名模型，保留本地副本：{cached.name}")
+                checksums[cached.name] = actual
             if not valid(cached, size):
                 raise RuntimeError(f"云盘归档校验失败：{cached.name}")
             progress.change(cached.name, "verifying", archive=size)
@@ -475,8 +483,8 @@ def prefetch_cache(cache_dir, files=None, include_image=True, include_rewriter=T
             with drive_lock:
                 got = download()
                 if cached.exists():
-                    if not valid(cached, size):
-                        raise RuntimeError(f"同名模型发生冲突：{cached}")
+                    if not valid(cached, size) or sha256_file(got) != sha256_file(cached):
+                        raise RuntimeError(f"同名模型发生冲突，保留暂存文件：{cached}")
                 else:
                     got.replace(cached)
                 progress.change(cached.name, "verifying", archive=size)
