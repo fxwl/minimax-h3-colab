@@ -492,7 +492,7 @@ function viewUrl(v) { return `api/view?filename=${encodeURIComponent(v.filename)
 function jobMedia(j) {
   if (j.mode === "image" && j.status === "done" && j.image) {
     const cheer = state.cheer?.has(j.id) ? `<img class="cheer" src="static/img/cheer.png" alt="">` : "";
-    return `<div class="media">${cheer}<a href="${viewUrl(j.image)}" target="_blank"><img class="result" src="${viewUrl(j.image)}" alt=""></a></div>`;
+    return `<div class="media">${cheer}<a href="${viewUrl(j.image)}" target="_blank"><img class="result" loading="lazy" decoding="async" src="${viewUrl(j.image)}" alt=""></a></div>`;
   }
   if (j.status === "done" && (j.video || j.full_video)) {
     const tabs = [];
@@ -501,7 +501,7 @@ function jobMedia(j) {
     const pick = state.videoTab[j.id] || tabs[0][0];
     const cur = tabs.find(t => t[0] === pick) || tabs[0];
     const cheer = state.cheer?.has(j.id) ? `<img class="cheer" src="static/img/cheer.png" alt="">` : "";
-    return `<div class="media">${cheer}<video controls preload="metadata" src="${cur[2]}"></video></div>` +
+    return `<div class="media">${cheer}<video controls preload="none" src="${cur[2]}"></video></div>` +
       (tabs.length > 1 ? `<div class="vtabs">${tabs.map(t => `<button data-tab="${t[0]}" class="${t[0] === cur[0] ? "active" : ""}">${t[1]}</button>`).join("")}</div>` : "");
   }
   if (j.status === "error") {
@@ -654,7 +654,7 @@ function runCard(r) {
       <span>${r.planner === "gemini" ? "💎 Gemini" : "🧠 本地 MoE"}</span>
       ${meta ? `<span>规划 ${meta.seconds} 秒・${meta.rounds} 轮</span>` : ""}</div>
     ${r.error ? `<div class="error">${esc(r.error)}</div>` : ""}
-    ${fin ? `<video controls preload="metadata" src="${fin}"></video>` : ""}
+    ${fin ? `<video controls preload="none" src="${fin}"></video>` : ""}
     ${segs}
     ${r.status === "planning" || r.status === "generating" ? `<div class="revise"><button class="pill small" data-ract="stop">停止</button></div>` :
       r.plan ? `<div class="revise"><input placeholder="想改什么？例：第二段改成下雨，她撑着伞" maxlength="200"><button class="pill small blue" data-ract="revise">✏️ 修改</button></div>` : ""}
