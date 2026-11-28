@@ -3,6 +3,41 @@ QUALITY_MODEL = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_dmad_pdmd_realism_bf1
 QUALITY_CLIP = "qwen3vl_32b_minimax_h3_bf16.safetensors"
 QUALITY_VAE = "minimax_h3_video_vae_fp16.safetensors"
 QUALITY_STEPS = 8
+BALANCED_MODEL = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_dmad_pdmd_realism_int8_convrot.safetensors"
+FAST_MODEL = "fasth3_omniref_qad_nvfp4_comfy.safetensors"
+FAST_FP8_MODEL = "fasth3_omniref_fp8_comfy.safetensors"
+CLIP_NVFP4 = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+CLIP_INT8 = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+TRIPRISM_REPO = "OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism"
+OFFICIAL_REPO = "Comfy-Org/MiniMax-H3"
+PRODUCTION_MODES = ("quality", "balanced", "speed")
+
+
+def production_spec(mode, blackwell=True):
+    if mode not in PRODUCTION_MODES:
+        raise ValueError("未知的生产模式")
+    compact_clip = CLIP_NVFP4 if blackwell else CLIP_INT8
+    if mode == "quality":
+        model, clip, repo, crf = QUALITY_MODEL, QUALITY_CLIP, TRIPRISM_REPO, 12
+    elif mode == "balanced":
+        model, clip, repo, crf = BALANCED_MODEL, compact_clip, TRIPRISM_REPO, 14
+    else:
+        model, clip, repo, crf = (FAST_MODEL, compact_clip,
+                                  "FastVideo/FastH3-Omni-NVFP4-QAD-Comfy", 16) if blackwell else (
+                                  FAST_FP8_MODEL, compact_clip, "FastVideo/FastH3-Omni-FP8-Comfy", 16)
+    return {"model": model, "clip": clip, "vae": QUALITY_VAE, "repo": repo,
+            "steps": QUALITY_STEPS, "crf": crf}
+
+
+def production_files(blackwell=True):
+    files = [(OFFICIAL_REPO, "vae/minimax_h3_audio_vae_fp32.safetensors", "vae")]
+    for mode in PRODUCTION_MODES:
+        spec = production_spec(mode, blackwell)
+        files += [(spec["repo"], spec["model"], "diffusion_models"),
+                  (OFFICIAL_REPO, "text_encoders/" + spec["clip"], "text_encoders"),
+                  (OFFICIAL_REPO, "vae/" + spec["vae"], "vae")]
+    return list(dict.fromkeys(files))
+
 
 
 def _bypass(graph, node, port):
@@ -16,7 +51,7 @@ def _bypass(graph, node, port):
     del graph[node]
 
 
-def apply_quality_workflow(graph):
+def apply_quality_workflow(graph, mode="quality", blackwell=True):
     """Rewire the classic graph to native full-resolution sampling.
 
     The TriPRISM checkpoint already contains DMAD/PDMD and realism adapters.
@@ -26,9 +61,10 @@ def apply_quality_workflow(graph):
     is a conservative starting point inherited from the H3 family, NOT a
     validated benchmark or a claim of an upstream TriPRISM recipe.
     """
-    graph["192"]["inputs"].update(unet_name=QUALITY_MODEL, weight_dtype="default")
-    graph["38"]["inputs"]["clip_name"] = QUALITY_CLIP
-    graph["36"]["inputs"]["vae_name"] = QUALITY_VAE
+    spec = production_spec(mode, blackwell)
+    graph["192"]["inputs"].update(unet_name=spec["model"], weight_dtype="default")
+    graph["38"]["inputs"]["clip_name"] = spec["clip"]
+    graph["36"]["inputs"]["vae_name"] = spec["vae"]
 
     for node in ("53", "400", "404", "342", "344", "343", "331", "332"):
         _bypass(graph, node, "model")
@@ -37,7 +73,7 @@ def apply_quality_workflow(graph):
 
     old = graph["397"]["inputs"]
     seed = old["seed"]
-    graph["261"]["inputs"].update(steps=QUALITY_STEPS, scheduler="simple")
+    graph["261"]["inputs"].update(steps=spec["steps"], scheduler="simple")
     graph["255"]["inputs"]["sampler_name"] = "euler"
     graph["333"]["inputs"].update(shift_video=12.0, shift_audio=3.0)
     graph["quality_noise"] = {
@@ -55,5 +91,5 @@ def apply_quality_workflow(graph):
     # Latest ComfyUI supports explicit H.264 encoding CRF via these dynamic fields.
     graph["sv"]["inputs"].update({
         "format": "mp4", "format.codec": "h264",
-        "format.codec.encoding": "re-encode", "format.codec.encoding.crf": 12.0})
+        "format.codec.encoding": "re-encode", "format.codec.encoding.crf": float(spec["crf"])})
     return seed
