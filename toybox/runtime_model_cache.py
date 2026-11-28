@@ -73,7 +73,8 @@ class RuntimeModelCache:
         self.root = self.comfy / CACHE_NAME
         self.weights = self.root / "weights"
         self.index = self.root / "index.json"
-        if _within(self.root, self.drive) or self.root.is_symlink() or self.weights.is_symlink():
+        if (self.models.is_symlink() or _within(self.models, self.drive)
+                or _within(self.root, self.drive) or self.root.is_symlink() or self.weights.is_symlink()):
             raise RuntimeError("本地缓存目录不能位于云盘或使用符号链接")
         self.weights.mkdir(parents=True, exist_ok=True)
         self.enabled = bool(enabled)
@@ -181,7 +182,13 @@ class RuntimeModelCache:
 
     def status(self):
         with self._lock:
-            return dict(self._status)
+            result = dict(self._status)
+        try:
+            disk, reserve, budget = self._limits()
+            result.update(free=disk.free, reserve=reserve, budget=budget)
+        except OSError:
+            pass
+        return result
 
     def _refresh(self, **values):
         disk, reserve, budget = self._limits()
@@ -209,6 +216,9 @@ class RuntimeModelCache:
         Adopt only byte-identical legacy local copies. An interrupted configure
         can be rerun; it never writes or deletes a Drive weight.
         """
+        files, sources = list(files), list(sources)
+        if len(files) != len(sources):
+            raise ValueError("模型列表与云盘文件列表不匹配")
         active = set()
         for (_, name, folder), source in zip(files, sources):
             key = (PurePosixPath(folder) / Path(name).name).as_posix()
