@@ -38,18 +38,31 @@ def resources():
         return None
 
 
-def can_overlap(profile, sample, utilization, max_util=85):
-    """Both full serial budgets plus headroom must fit. Unknown means no."""
-    if not profile or not sample or len(utilization) < 3:
-        return False
+def overlap_reason(profile, sample, utilization, max_util=85, other_profile=None):
+    """Return None if two jobs can safely overlap, else a specific diagnostic reason."""
+    cand = profile if other_profile is None else other_profile
+    if not profile or not cand:
+        return "learning_serial"
+    if not sample or len(utilization) < 3:
+        return "serial_safe"
     # Keep spare room for CUDA context, allocator fragmentation, host spikes.
-    gpu_budget = profile["gpu"] * 1.15
-    ram_budget = profile["ram"] * 1.15
+    gpu_a = profile["gpu"] * 1.15
+    gpu_b = cand["gpu"] * 1.15
+    ram_a = profile["ram"] * 1.15
+    ram_b = cand["ram"] * 1.15
     gpu_reserve = max(2048, sample["total"] * .08)
     ram_reserve = max(4096, sample["ram_total"] * .10)
-    return (max(2 * gpu_budget, sample["used"] + gpu_budget) + gpu_reserve <= sample["total"]
-            and max(2 * ram_budget, sample["ram_used"] + ram_budget) + ram_reserve <= sample["ram_total"]
-            and sum(utilization) / len(utilization) < max_util)
+    if (max(gpu_a + gpu_b, sample["used"] + gpu_b) + gpu_reserve > sample["total"]
+            or max(ram_a + ram_b, sample["ram_used"] + ram_b) + ram_reserve > sample["ram_total"]):
+        return "serial_vram"
+    if sum(utilization) / len(utilization) >= max_util:
+        return "serial_gpu_busy"
+    return None
+
+
+def can_overlap(profile, sample, utilization, max_util=85, other_profile=None):
+    """Both full serial budgets plus headroom must fit. Unknown means no."""
+    return overlap_reason(profile, sample, utilization, max_util=max_util, other_profile=other_profile) is None
 
 
 def failed(message):
@@ -90,6 +103,7 @@ class AdaptivePool:
         self.profiles = {}
         self.blocked = set()
         self.secondary_warm_profiles = set()
+        self.secondary_model_files = None
         self.idle_since = None
         self.proc = None
         self.ready = False
@@ -235,6 +249,7 @@ class AdaptivePool:
             self.proc = None
         self.ready = False
         self.secondary_warm_profiles.clear()
+        self.secondary_model_files = None
         if had_secondary and self.unmonitor_worker is not None:
             try:
                 self.unmonitor_worker(self.urls[1])
@@ -300,7 +315,7 @@ class AdaptivePool:
                 self.pending.appendleft(jid)
                 # Confirmed OOM, not an uncertain network error. Retry only after wave drains.
                 continue
-            if not error and key and not job["parallel"] and not self.proc and job["samples"] >= 4:
+            if not error and key and not job["parallel"] and not self.proc and job["samples"] >= 2:
                 old = self.profiles.get(key, {})
                 self.profiles[key] = {"gpu": max(job["peak_gpu"], old.get("gpu", 0)),
                                       "ram": max(job["peak_ram"], old.get("ram", 0)),
@@ -370,16 +385,17 @@ class AdaptivePool:
                         self.prepared_jid = jid
             if self.wave and not self.active:
                 wave = self.wave
+                wave_keys = tuple(wave.get("keys") or ([wave["key"]] if wave.get("key") else []))
                 # Do not permanently block on the first cold-start wave that pays
                 # secondary process launch and initial weight loading overhead.
                 if not wave["ok"]:
-                    self.blocked.add(wave["key"])
+                    self.blocked.update(wave_keys)
                 elif wave.get("cold"):
-                    self.secondary_warm_profiles.add(wave["key"])
+                    self.secondary_warm_profiles.update(wave_keys)
                 elif wave["baseline"] / max(.1, now - wave["started"]) < 1.08:
-                    self.blocked.add(wave["key"])
+                    self.blocked.update(wave_keys)
                 else:
-                    self.secondary_warm_profiles.add(wave["key"])
+                    self.secondary_warm_profiles.update(wave_keys)
                 self.wave = None
             if self.wave:
                 self.reason = "parallel"
@@ -396,10 +412,16 @@ class AdaptivePool:
                 return
             self.idle_since = None
             if not self.active:
-                # Keep a warm secondary across compatible batches; retire for exclusive or different profiles.
+                # Keep a warm secondary across compatible same-weight batches; retire for exclusive or incompatible switches.
                 next_job = self.jobs[self.pending[0]]
+                incompatible_weights = False
+                if (self.ready and self.secondary_model_files is not None
+                        and self.model_cache is not None and hasattr(self.model_cache, "required")):
+                    incompatible_weights = not (self.model_cache.required(next_job["wf"]) <= self.secondary_model_files)
                 if (next_job["profile"] is None or next_job.get("force_serial")
-                        or (self.ready and next_job["profile"] not in self.secondary_warm_profiles)):
+                        or incompatible_weights
+                        or (self.ready and self.secondary_model_files is None
+                            and next_job["profile"] not in self.secondary_warm_profiles)):
                     self.retire_secondary()
                 try:
                     remote = self.call(0, "/queue")
@@ -423,35 +445,70 @@ class AdaptivePool:
             running = self.jobs[self.active[0]]
             candidate = self.jobs[self.pending[0]]
             key = running["profile"]
+            cand_key = candidate["profile"]
             profile = self.profiles.get(key)
+            cand_profile = self.profiles.get(cand_key)
             # A second worker can only use the already prepared paths.
             # Never modify a model link or evict a cache while a job is active.
+            run_req = self.model_cache.required(running["wf"]) if self.model_cache is not None else None
             if self.model_cache is not None and not (
-                    self.model_cache.required(candidate["wf"]) <= self.model_cache.required(running["wf"])):
+                    self.model_cache.required(candidate["wf"]) <= run_req):
+                self.reason = "serial_model_switch"
+                return
+            if not key or not cand_key or running.get("force_serial") or candidate.get("force_serial") or self.start_failed:
                 self.reason = "serial_safe"
                 return
-            if (not key or candidate["profile"] != key or key in self.blocked or self.start_failed
-                    or running.get("force_serial") or candidate.get("force_serial")
-                    or running["samples"] < 3 or not can_overlap(profile, self.sample, self.utilization, max_util=self.max_util)):
+            if key in self.blocked or cand_key in self.blocked:
+                self.reason = "serial_blocked"
+                return
+            if not profile or not cand_profile:
+                self.reason = "learning_serial"
+                return
+            if running["samples"] < 3:
                 self.reason = "serial_safe"
+                return
+            reason = overlap_reason(profile, self.sample, self.utilization,
+                                    max_util=self.max_util, other_profile=cand_profile)
+            if reason is not None:
+                self.reason = reason
                 return
             if not self.ready:
-                # Do not pay the startup cost repeatedly for short jobs.
-                if profile["seconds"] >= 25 and now - running["started"] < profile["seconds"] * .5:
+                # Launch secondary for long jobs or batches with enough queued compatible work to amortize startup.
+                queued_compat_work = 0.0
+                for qid in self.pending:
+                    qj = self.jobs[qid]
+                    qp = self.profiles.get(qj["profile"])
+                    if not qp or qj["profile"] in self.blocked or qj.get("force_serial"):
+                        continue
+                    if self.model_cache is not None and not (self.model_cache.required(qj["wf"]) <= run_req):
+                        continue
+                    queued_compat_work += qp["seconds"]
+                long_job = profile["seconds"] >= 25 and now - running["started"] < profile["seconds"] * .5
+                if long_job or queued_compat_work >= 25:
+                    self.secondary_model_files = set(run_req) if run_req is not None else None
                     self.launch_secondary()
+                else:
+                    self.reason = "serial_safe"
                 return
             # Recheck fresh measurements after process startup, before allocating model weights.
-            if not can_overlap(profile, self.sample, self.utilization, max_util=self.max_util):
+            reason = overlap_reason(profile, self.sample, self.utilization,
+                                    max_util=self.max_util, other_profile=cand_profile)
+            if reason is not None:
+                self.reason = reason
                 return
             second = self.pending.popleft()
             self.dispatch(1, second, now)
             if 1 not in self.active:
-                self.blocked.add(key)
+                self.blocked.add(cand_key)
                 return
+            if run_req is not None:
+                self.secondary_model_files = set(run_req)
             running["parallel"] = self.jobs[second]["parallel"] = True
-            self.wave = {"ids": (running["id"], second), "key": key, "ok": True,
-                         "cold": key not in self.secondary_warm_profiles,
-                         "baseline": 2 * profile["seconds"], "started": running["started"]}
+            self.wave = {"ids": (running["id"], second), "key": key, "keys": (key, cand_key), "ok": True,
+                         "cold": (key not in self.secondary_warm_profiles
+                                  or cand_key not in self.secondary_warm_profiles),
+                         "baseline": profile["seconds"] + cand_profile["seconds"],
+                         "started": running["started"]}
             self.reason = "parallel"
 
     def run(self):

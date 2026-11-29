@@ -739,7 +739,7 @@ async function loadScheduler() {
     const g = s.gpu;
     $("#schedulerGpu").textContent = g ? `显存 ${(g.used/1024).toFixed(1)} / ${(g.total/1024).toFixed(1)} GiB · GPU 利用率 ${g.util}%` : "显卡资源暂不可用，安全串行";
     $("#schedulerBar").style.width = g?.total ? Math.min(100, Math.round(g.used/g.total*100)) + "%" : "0%";
-    const reasons = {learning_serial:"正在采集首次生成资源数据", idle:"空闲，等待任务", serial:"单任务执行，保护生成质量", serial_safe:"当前资源或历史吞吐不适合并发，自动串行", starting_worker:"正在启动额外推理进程", parallel:"资源充足，双任务并行", waiting_engine:"等待推理引擎就绪", preparing_models:"正在按需准备模型，生成开始前检查磁盘空间"};
+    const reasons = {learning_serial:"正在采集首次生成资源数据（单条完成后自动评估并发）", idle:"空闲，等待任务", serial:"单任务执行，保护生成质量", serial_safe:"当前任务量较短或正在采样，暂不启动双进程", serial_vram:"双开显存/内存会超上限（如 BF16 大模型），自动安全串行", serial_gpu_busy:"单任务已吃满 GPU 算力（≥85%），双开不会提速，自动串行", serial_model_switch:"下一条需切换模型权重，等待当前完成后切换", serial_blocked:"该规格历史实测并发 OOM 或未提速，已自动锁定串行", starting_worker:"正在启动额外推理进程", parallel:"资源充足，双任务并行", waiting_engine:"等待推理引擎就绪", preparing_models:"正在按需准备模型，生成开始前检查磁盘空间"};
     $("#schedulerReason").textContent = reasons[s.reason] || "根据实时资源自动调度";
     const c = s.disk_cache;
     $("#schedulerDiskCache").hidden = !c;

@@ -317,6 +317,73 @@ class CacheSchedulerTests(unittest.TestCase):
             finally:
                 pool.close()
 
+    def test_cross_profile_and_short_batch_overlap_and_exact_reasons(self):
+        from adaptive_pool import overlap_reason
+        sample = {"total": 98304, "used": 26000, "util": 45, "ram_total": 160000, "ram_used": 32000}
+        p5 = {"gpu": 22000, "ram": 24000, "seconds": 12.0}
+        p6 = {"gpu": 24000, "ram": 25000, "seconds": 15.0}
+        self.assertIsNone(overlap_reason(p5, sample, [40, 45, 50], other_profile=p6))
+        self.assertEqual(overlap_reason({"gpu": 55000, "ram": 24000, "seconds": 40}, sample, [40, 45, 50]), "serial_vram")
+        self.assertEqual(overlap_reason(p5, sample, [90, 92, 95]), "serial_gpu_busy")
+        self.assertEqual(overlap_reason(None, sample, [40, 45, 50]), "learning_serial")
+
+        launched = []
+        dispatched = []
+
+        class SameWeightCache:
+            def prepare(self, wf, cancel_event=None):
+                pass
+            def status(self):
+                return {"phase": "idle"}
+            def cancel(self):
+                pass
+            def required(self, wf):
+                return {n["inputs"]["model_name"] for n in wf.values()}
+
+        def request(url, path, payload):
+            if path == "/queue":
+                running_ids = [[0, pid] for u, pid in dispatched if u == url]
+                return {"queue_running": running_ids, "queue_pending": []}
+            if path == "/prompt":
+                dispatched.append((url, payload["prompt_id"]))
+                return {"prompt_id": payload["prompt_id"]}
+            if path.startswith("/history/"):
+                return {}
+            raise AssertionError(path)
+
+        with tempfile.TemporaryDirectory() as temp:
+            pool = AdaptivePool(request, "http://localhost:8188", "test",
+                                temp, temp, temp, lambda _: None,
+                                telemetry=lambda: sample, model_cache=SameWeightCache())
+            try:
+                pool.profiles["p5"] = p5
+                pool.profiles["p6"] = p6
+                pool.launch_secondary = lambda: launched.append(True)
+                # Queue 3 short jobs (12s + 15s + 12s): individual < 25s, but queued work 27s >= 25s
+                j1 = pool.submit(graph("m.safetensors"), profile="p5")
+                j2 = pool.submit(graph("m.safetensors"), profile="p6")
+                j3 = pool.submit(graph("m.safetensors"), profile="p5")
+                pool.tick()  # starts prepare
+                for _ in range(50):
+                    pool.tick()
+                    if pool.active:
+                        break
+                    time.sleep(.01)
+                self.assertIn(j1, pool.active.values())
+                # Collect 3 telemetry samples -> triggers batch-aware launch_secondary despite 12s < 25s
+                for _ in range(3):
+                    pool.tick()
+                self.assertEqual(len(launched), 1)
+                # Once worker 2 is ready, p6 overlaps with p5 because both share weights & fit VRAM
+                pool.ready = True
+                pool.tick()
+                self.assertEqual(pool.status()["reason"], "parallel")
+                self.assertEqual(len(pool.active), 2)
+                self.assertIn(j2, pool.active.values())
+                self.assertIn(j3, pool.pending)
+            finally:
+                pool.close()
+
 
 if __name__ == "__main__":
     unittest.main()
